@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from functools import partial
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -6,6 +7,7 @@ from jwt import InvalidTokenError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings, get_settings
+from ..core.email import EmailSender, send_email
 from ..core.security import decode_access_token
 from ..db import get_session
 from ..models import Role, User
@@ -36,6 +38,11 @@ async def get_current_user(
     user = await user_repository.get_by_id(session, int(payload["sub"]))
     if user is None or not user.is_active:
         raise _UNAUTHORIZED
+    # A token minted before the user's last password change carries an
+    # older version and is rejected, which is what "changing your password
+    # logs you out everywhere" means for a stateless token.
+    if payload.get("ver") != user.token_version:
+        raise _UNAUTHORIZED
     return user
 
 
@@ -46,3 +53,7 @@ def require_role(*roles: Role) -> Callable[[User], Awaitable[User]]:
         return user
 
     return check_role
+
+
+def get_email_sender(settings: Settings = Depends(get_settings)) -> EmailSender:
+    return partial(send_email, settings)

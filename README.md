@@ -18,9 +18,9 @@ Full detail on what each role can and can't do is in `docs/requirements.md`.
 
 ## Features
 
-See `docs/requirements.md` for the full, locked specification. At a high level: authenticated login, ticket CRUD with an enforced lifecycle (a closed ticket is permanently immutable), per-agent ownership rules, filtered/paginated/sorted ticket listing, status/priority/customer summaries, and admin-only CSV bulk import with a per-row validation report.
+See `docs/requirements.md` for the full, locked specification. At a high level: authenticated login, self-service password changes and emailed reset codes, ticket CRUD with an enforced lifecycle (a closed ticket is permanently immutable), per-agent ownership rules, filtered/paginated/sorted ticket listing, status/priority/customer summaries, and admin-only CSV bulk import with a per-row validation report.
 
-**Implemented so far:** `POST /auth/login` (bearer token, 60-minute TTL), password hashing, and the `get_current_user`/`require_role` dependencies every other endpoint builds on; admin-only `POST /users` and `PATCH /users/{id}` (no delete endpoint — accounts are deactivated, never removed); `POST /tickets`, `GET /tickets/{id}`, `PATCH /tickets/{id}` with ownership rules (an agent edits only their own assigned tickets and can never reassign one) and the closed-ticket-is-fully-immutable lifecycle rule; `GET /tickets` (filter/sort on every column but `id`, default page size 30, max 100) and `GET /tickets/summary` (counts by status/priority/customer); admin-only `POST /tickets/import` (CSV, 5 MB cap, reuses the same validation as `POST /tickets` row by row, reports every skipped row with a reason rather than failing the whole file).
+**Implemented so far:** `POST /auth/login` (bearer token, 60-minute TTL), password hashing, and the `get_current_user`/`require_role` dependencies every other endpoint builds on; `POST /auth/change-password` (any logged-in user, current password required) and `POST /auth/password-reset/request` and `/confirm` (an emailed single-use code), where any password change logs that user out everywhere; admin-only `GET /users`, `POST /users` and `PATCH /users/{id}` (no delete endpoint — accounts are deactivated, never removed); `POST /tickets`, `GET /tickets/{id}`, `PATCH /tickets/{id}` with ownership rules (an agent edits only their own assigned tickets and can never reassign one) and the closed-ticket-is-fully-immutable lifecycle rule; `GET /tickets` (filter/sort on every column but `id`, default page size 30, max 100) and `GET /tickets/summary` (counts by status/priority/customer); admin-only `POST /tickets/import` (CSV, 5 MB cap, reuses the same validation as `POST /tickets` row by row, reports every skipped row with a reason rather than failing the whole file).
 
 ## Architecture
 
@@ -36,36 +36,136 @@ src/
   repositories/     database access
   models/          SQLAlchemy ORM models (source of truth for the schema)
   schemas/         Pydantic request/response shapes
-  core/            security (password hashing, JWT)
+  core/            security (password hashing, JWT) and outgoing email
 alembic/           database migrations, generated from src/models
 tests/             mirrors src/; runs against a real Postgres test database
 docs/
   requirements.md  full functional/non-functional spec, acceptance criteria
   adr/             architecture decision records
-docker-compose.yml local Postgres for dev + a separate test database
+docker-compose.yml local Postgres for dev + a separate test database, and Mailpit for local email
 ```
 
 Two Postgres databases run side by side in the same container: `ticket_service` for local dev, `ticket_service_test` for the test suite, so tests never touch dev data (see `scripts/init-test-db.sql`).
 
+Schema changes go through Alembic migrations rather than SQLAlchemy's `create_all()`. `create_all()` only creates missing tables and never alters an existing one, so adding a column or changing a constraint later would mean dropping the table and losing its data. Each migration is a versioned, reviewable step that upgrades a database in place, and the `alembic_version` table records which step each database has reached. The same migrations build both the dev and test databases, so tests run against the exact schema the app uses.
+
 ## Setup
 
-Requires Python 3.13 and Docker (for local PostgreSQL).
+Requires Python 3.13 and Docker Desktop (for local PostgreSQL and a local mail catcher). Run every command from the project root, because the app reads `.env` from the current directory.
+
+**1. Install and configure (once).**
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\pip install -e ".[dev]"
 copy .env.example .env   # then fill in real values — never commit .env
-docker compose up -d db
+```
+
+**2. Start the Docker engine.** Open Docker Desktop and wait until it reports "Engine running". `docker version` should then print both a Client and a Server section. An error under Server means the engine has not finished starting.
+
+**3. Start the database and mail catcher.**
+
+```powershell
+docker compose up -d
+docker compose ps
+```
+
+Wait until both services show `(healthy)`. Data lives in the `pgdata` volume, so it survives container restarts. The `mailpit` service catches every email the app sends (password reset codes) and shows it at `http://127.0.0.1:8025`. Nothing is delivered to a real inbox, and the default SMTP settings in `.env.example` already point at it.
+
+**4. Apply migrations.** This creates the tables on a fresh database and does nothing if the database is already current.
+
+```powershell
 .venv\Scripts\python -m alembic upgrade head
 ```
 
+Users that existed before email addresses were added receive a placeholder such as `user8@example.invalid`. Set a real address with `PATCH /users/{id}` before that user tries a password reset.
+
+**5. Create the first admin (once per fresh database).** Every user-management endpoint requires an admin, so the first admin is created by calling the service layer directly. This runs the same validation and password hashing as `POST /users` and skips only the HTTP-layer admin check. It asks for an email address and then a password, and the password prompt does not echo what you type. Paste the whole block, keeping the closing `'@` at the start of its line.
+
+```powershell
+.venv\Scripts\python -c @'
+import asyncio, getpass
+from src.db import async_session_factory
+from src.models import Role
+from src.schemas.user import UserCreate
+from src.services.user_service import create_user
+
+async def main():
+    email = input('Admin email: ')
+    data = UserCreate(username='admin', email=email, password=getpass.getpass('New admin password (8+ chars): '), role=Role.ADMIN)
+    async with async_session_factory() as session:
+        user = await create_user(session, data)
+        print('Created user', user.id, user.username, user.role.value)
+
+asyncio.run(main())
+'@
+```
+
+Every later account is created through `POST /users`.
+
 ## Usage
 
-Not yet available — no HTTP endpoints are implemented.
+Start the API server (the database container must be running):
+
+```powershell
+.venv\Scripts\python -m uvicorn src.main:app --reload
+```
+
+`src.main:app` tells Uvicorn to import the module `src/main.py` and serve the FastAPI object named `app`. By default it listens on `http://127.0.0.1:8000`, which is reachable only from this machine. `--reload` restarts the server when code changes and is meant for development only. Other common options are `--host` and `--port`, and `.venv\Scripts\python -m uvicorn --help` lists the rest.
+
+The server keeps running until you stop it, so use a second terminal for other commands.
+
+### Calling the API from the browser
+
+With the server running, open `http://127.0.0.1:8000/docs` for interactive API documentation generated from the code (Swagger UI, built from the OpenAPI description at `/openapi.json`). The root URL `/` has no route and returns `404`.
+
+1. Open `POST /auth/login`, choose "Try it out", and send your username and password.
+2. Copy the `access_token` value from the response.
+3. Choose "Authorize" at the top of the page and paste the token. Every request from the page now carries it.
+
+Tokens expire after 60 minutes, after which requests return `401` until you log in again.
+
+### Calling the API from PowerShell
+
+Authorization is a single `Authorization: Bearer <token>` header sent with every request. The server keeps no login session.
+
+```powershell
+$login = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/auth/login `
+  -ContentType "application/json" `
+  -Body '{"username": "<username>", "password": "<password>"}'
+$headers = @{ Authorization = "Bearer $($login.access_token)" }
+
+Invoke-RestMethod -Uri http://127.0.0.1:8000/users -Headers $headers
+Invoke-RestMethod -Uri http://127.0.0.1:8000/tickets -Headers $headers
+```
+
+### Changing or resetting a password
+
+Any logged-in user can change their own password with `POST /auth/change-password`, sending `current_password` and `new_password`. A user who has forgotten theirs follows these steps.
+
+1. Send `POST /auth/password-reset/request` with `{"email": "<address>"}`. The response is always `202` with the same message, whether or not the address belongs to an account.
+2. Open the Mailpit inbox at `http://127.0.0.1:8025` and copy the reset code from the email. It works once and expires after 30 minutes.
+3. Send `POST /auth/password-reset/confirm` with `{"code": "<code>", "new_password": "<new password>"}`.
+
+Every password change, including one an admin makes through `PATCH /users/{id}`, invalidates the user's existing tokens. Log in again afterward.
+
+### Inspecting the database
+
+`psql` runs inside the database container, so nothing extra needs installing.
+
+```powershell
+docker compose exec db psql -U ticket_service -d ticket_service -c "select id, username, email, role, is_active from users order by id;"
+```
+
+Docker Desktop offers the same through the container's Exec tab, where `psql -U ticket_service -d ticket_service` opens an interactive session (`\dt` lists tables, `\q` quits). User IDs can have gaps because Postgres never reuses a sequence value, even after a rolled-back insert.
+
+### Stopping
+
+Press `Ctrl+C` in the server's terminal, then run `docker compose stop` to stop the database and Mailpit and keep the data. `docker compose down -v` also deletes the `pgdata` volume, which erases every user and ticket, so setup steps 4 and 5 must be repeated afterward.
 
 ## Tests
 
-Requires the Postgres container to be running (`docker compose up -d db`) — the test suite runs real migrations against `ticket_service_test` and exercises actual database constraints, not mocks.
+Requires the Postgres container to be running (`docker compose up -d db`) — the test suite runs real migrations against `ticket_service_test` and exercises actual database constraints, not mocks. Mailpit is not needed, because tests replace the email sender with an in-memory outbox and never open an SMTP connection.
 
 ```powershell
 .venv\Scripts\python -m pytest
@@ -76,9 +176,11 @@ Requires the Postgres container to be running (`docker compose up -d db`) — th
 
 Full detail will live in `docs/security.md` once there's an API surface to review; headline expectations are captured in `docs/requirements.md` §4 (password hashing, parameterized queries only, server-side role checks, no secrets in code/logs/README).
 
+Password reset follows ADR 0002. The reset request endpoint answers identically whether or not an account exists and sends its email in the background, so neither the response nor its timing reveals which addresses are registered. Reset codes are random, single-use, expire after 30 minutes, and are stored only as SHA-256 hashes. Each access token carries the user's `token_version`, which every password change increments, so a change revokes all earlier tokens instead of leaving them valid until expiry. Mailpit's ports are bound to `127.0.0.1` because its inbox holds live reset codes.
+
 ## Limitations
 
-No frontend and no cloud deployment. See `docs/requirements.md` §6 for the full list of non-goals.
+No frontend and no cloud deployment. The first admin is created with a one-off command rather than a dedicated CLI. `GET /users` returns every account without pagination, which suits a support team's size but would need paging for a much larger user base. Login and reset requests are not rate limited, so repeated reset requests can flood a user's inbox, although each new code cancels the previous one. Reset emails carry a code to submit through the API rather than a link, because there is no frontend for a link to open. See `docs/requirements.md` §6 for the full list of non-goals.
 
 ## Lessons learned
 

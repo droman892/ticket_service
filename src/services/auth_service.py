@@ -32,4 +32,6 @@ async def authenticate(session: AsyncSession, username: str, password: str) -> U
 
 
 def issue_token(user: User, settings: Settings) -> str:
-    return create_access_token(user_id=user.id, role=user.role.value, settings=settings)
+    return create_access_token(
+        user_id=user.id, role=user.role.value, token_version=user.token_version, settings=settings
+    )

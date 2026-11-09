@@ -36,8 +36,10 @@ async def test_invalid_row_is_reported_and_others_still_import(db_session: Async
     assert result.total == 3
     assert result.inserted == 2
     assert result.skipped == 1
-    assert result.errors[0].row_number == 2
+    # Spreadsheet row: header is row 1, so the 2nd data row is row 3.
+    assert result.errors[0].row_number == 3
     assert result.errors[0].ticket_id == "not-nine-digits"
+    assert result.errors[0].reason == "ticket_id: must be exactly 9 digits"
 
 
 async def test_duplicate_ticket_id_within_the_file_is_reported_on_the_second_occurrence(
@@ -52,7 +54,7 @@ async def test_duplicate_ticket_id_within_the_file_is_reported_on_the_second_occ
 
     assert result.inserted == 1
     assert result.skipped == 1
-    assert result.errors[0].row_number == 2
+    assert result.errors[0].row_number == 3
     assert "earlier in this file" in result.errors[0].reason
 
 
@@ -94,3 +96,16 @@ async def test_empty_file_with_only_a_header_imports_nothing(db_session: AsyncSe
     assert result.total == 0
     assert result.inserted == 0
     assert result.errors == []
+
+
+async def test_row_number_counts_records_so_a_multi_line_value_does_not_shift_it(db_session: AsyncSession) -> None:
+    content = _csv(
+        '111111111,"Acme\nNorth",low,open,1.5',
+        "bad-id,Globex,high,open,1.0",
+    )
+
+    result = await import_tickets_csv(db_session, content)
+
+    # The first record spans two physical lines but is still spreadsheet
+    # row 2, so the bad record is row 3 (not line 4 of the file).
+    assert result.errors[0].row_number == 3

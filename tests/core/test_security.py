@@ -22,12 +22,13 @@ def test_hash_password_does_not_store_plaintext_and_verifies_correctly() -> None
 
 
 def test_access_token_round_trips_its_claims() -> None:
-    token = create_access_token(user_id=42, role="agent", settings=_SETTINGS)
+    token = create_access_token(user_id=42, role="agent", token_version=3, settings=_SETTINGS)
 
     payload = decode_access_token(token, _SETTINGS)
 
     assert payload["sub"] == "42"
     assert payload["role"] == "agent"
+    assert payload["ver"] == 3
 
 
 def test_expired_token_is_rejected() -> None:

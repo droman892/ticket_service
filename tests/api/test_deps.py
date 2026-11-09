@@ -11,7 +11,7 @@ from src.models import Role, User
 
 
 async def _make_user(session: AsyncSession, *, role: Role = Role.AGENT, is_active: bool = True) -> User:
-    user = User(username="u", password_hash=hash_password("pw"), role=role, is_active=is_active)
+    user = User(username="u", email="u@example.com", password_hash=hash_password("pw"), role=role, is_active=is_active)
     session.add(user)
     await session.flush()
     return user
@@ -24,7 +24,7 @@ def _bearer(token: str) -> HTTPAuthorizationCredentials:
 async def test_get_current_user_returns_the_user_for_a_valid_token(db_session: AsyncSession) -> None:
     user = await _make_user(db_session)
     settings = get_settings()
-    token = create_access_token(user_id=user.id, role=user.role.value, settings=settings)
+    token = create_access_token(user_id=user.id, role=user.role.value, token_version=user.token_version, settings=settings)
 
     result = await get_current_user(credentials=_bearer(token), session=db_session, settings=settings)
 
@@ -52,7 +52,7 @@ async def test_get_current_user_rejects_a_deactivated_user_even_with_a_valid_tok
 ) -> None:
     user = await _make_user(db_session, is_active=False)
     settings = get_settings()
-    token = create_access_token(user_id=user.id, role=user.role.value, settings=settings)
+    token = create_access_token(user_id=user.id, role=user.role.value, token_version=user.token_version, settings=settings)
 
     with pytest.raises(HTTPException) as exc_info:
         await get_current_user(credentials=_bearer(token), session=db_session, settings=settings)
@@ -75,3 +75,31 @@ async def test_require_role_rejects_a_non_matching_role(db_session: AsyncSession
         await check(user=user)
 
     assert exc_info.value.status_code == 403
+
+
+async def test_get_current_user_rejects_a_token_issued_before_the_last_password_change(
+    db_session: AsyncSession,
+) -> None:
+    user = await _make_user(db_session)
+    settings = get_settings()
+    stale = create_access_token(
+        user_id=user.id, role=user.role.value, token_version=user.token_version, settings=settings
+    )
+    user.token_version += 1
+    await db_session.flush()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(credentials=_bearer(stale), session=db_session, settings=settings)
+
+    assert exc_info.value.status_code == 401
+
+
+async def test_get_current_user_rejects_a_token_without_a_version_claim(db_session: AsyncSession) -> None:
+    user = await _make_user(db_session)
+    settings = get_settings()
+    legacy = jwt.encode({"sub": str(user.id), "role": "agent"}, settings.jwt_secret, algorithm="HS256")
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(credentials=_bearer(legacy), session=db_session, settings=settings)
+
+    assert exc_info.value.status_code == 401

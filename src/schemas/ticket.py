@@ -6,8 +6,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ..models import Priority, Status
 
-TICKET_ID_PATTERN = r"^[0-9]{9}$"
-
 SortField = Literal[
     "ticket_id", "customer", "priority", "status", "hours", "assigned_agent_id", "created_at", "updated_at"
 ]
@@ -21,12 +19,23 @@ def _validate_half_hour_step(value: Decimal | None) -> Decimal | None:
 
 
 class TicketCreate(BaseModel):
-    ticket_id: str = Field(pattern=TICKET_ID_PATTERN)
+    ticket_id: str
     customer: str = Field(min_length=1, max_length=30)
     priority: Priority
     status: Status = Status.OPEN
     hours: Decimal = Field(ge=Decimal("0.5"), le=Decimal("40"))
     assigned_agent_id: int | None = None
+
+    @field_validator("ticket_id")
+    @classmethod
+    def ticket_id_format(cls, v: str) -> str:
+        # A validator rather than Field(pattern=...) so the error reads in
+        # plain English instead of quoting the regex at the caller.
+        # isascii() matters: str.isdigit() also accepts digits from other
+        # scripts, such as Arabic-Indic numerals.
+        if not (len(v) == 9 and v.isascii() and v.isdigit()):
+            raise ValueError("must be exactly 9 digits")
+        return v
 
     @field_validator("hours")
     @classmethod

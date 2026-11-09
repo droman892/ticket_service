@@ -17,5 +17,16 @@ services:
       timeout: 5s
       retries: 10
 
+  # Local-only mail catcher: accepts SMTP on 1025 and shows every message
+  # in a web inbox on 8025. Nothing is delivered to a real address. Bound
+  # to 127.0.0.1 because the inbox holds live reset codes and should not
+  # be reachable from other machines on the network.
+  mailpit:
+    image: axllent/mailpit:v1.27.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+
 volumes:
   pgdata:

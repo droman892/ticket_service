@@ -1,0 +1,24 @@
+ticket_id,customer,priority,status,hours
+300000001,Acme Corp,low,open,0.5
+300000002,Globex,medium,in_progress,40
+300000003,Initech,high,closed,12.5
+300000004,"Smith, Jones & Co",medium,open,3.0
+300000005,ABCDEFGHIJKLMNOPQRSTUVWXYZABCD,low,open,1.0
+100000001,Already In DB,low,open,1.0
+300000001,Repeat Of Row One,low,open,1.0
+12345,Short Id Ltd,low,open,1.0
+1234567890,Long Id Ltd,low,open,1.0
+30000001X,Letters Ltd,low,open,1.0
+,No Id Ltd,low,open,1.0
+300000012,,low,open,1.0
+300000013,ABCDEFGHIJKLMNOPQRSTUVWXYZABCDE,low,open,1.0
+300000014,Case Matters Inc,High,open,1.0
+300000015,Pending Co,low,pending,1.0
+300000016,Zero Hours Co,low,open,0
+300000017,Overtime Co,low,open,41
+300000018,Odd Step Co,low,open,1.3
+300000019,Not A Number Co,low,open,abc
+300000020,Many Problems Co,urgent,done,99
+300000021,Too Few Columns,low,open
+300000022,Too Many Columns,low,open,1.0,extra
+ 300000023,Padded Id,low,open,1.0

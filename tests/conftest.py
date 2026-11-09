@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable, AsyncIterator
+from dataclasses import dataclass
 
 import pytest
 import pytest_asyncio
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from src.config import get_settings
 from src.core.security import create_access_token, hash_password
+from src.api.deps import get_email_sender
 from src.db import get_session
 from src.main import app
 from src.models import Role, User
@@ -63,8 +65,23 @@ async def db_session() -> AsyncIterator[AsyncSession]:
     await engine.dispose()
 
 
+@dataclass
+class SentEmail:
+    to: str
+    subject: str
+    body: str
+
+
+@pytest.fixture
+def outbox() -> list[SentEmail]:
+    """Every email the app tried to send during the test, in order. The
+    client fixture routes the app's email sender here, so no test ever
+    opens a real SMTP connection."""
+    return []
+
+
 @pytest_asyncio.fixture
-async def client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
+async def client(db_session: AsyncSession, outbox: list[SentEmail]) -> AsyncIterator[AsyncClient]:
     """An HTTP client for the app, sharing db_session's transaction — so a
     row a test creates directly via the ORM is visible to the request, and
     a row a request creates is visible back in the test, all rolled back
@@ -80,11 +97,16 @@ async def client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
     async def override_get_session() -> AsyncIterator[AsyncSession]:
         yield db_session
 
+    def override_get_email_sender() -> Callable[[str, str, str], None]:
+        return lambda to, subject, body: outbox.append(SentEmail(to, subject, body))
+
     app.dependency_overrides[get_session] = override_get_session
+    app.dependency_overrides[get_email_sender] = override_get_email_sender
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
     app.dependency_overrides.pop(get_session, None)
+    app.dependency_overrides.pop(get_email_sender, None)
 
 
 @pytest.fixture
@@ -97,11 +119,18 @@ def make_user(db_session: AsyncSession) -> Callable[..., Awaitable[User]]:
     async def _make_user(
         *,
         username: str = "user",
+        email: str | None = None,
         password: str = "password123",
         role: Role = Role.AGENT,
         is_active: bool = True,
     ) -> User:
-        user = User(username=username, password_hash=hash_password(password), role=role, is_active=is_active)
+        user = User(
+            username=username,
+            email=email or f"{username}@example.com",
+            password_hash=hash_password(password),
+            role=role,
+            is_active=is_active,
+        )
         db_session.add(user)
         await db_session.flush()
         return user
@@ -112,7 +141,9 @@ def make_user(db_session: AsyncSession) -> Callable[..., Awaitable[User]]:
 @pytest.fixture
 def auth_headers() -> Callable[[User], dict[str, str]]:
     def _headers(user: User) -> dict[str, str]:
-        token = create_access_token(user_id=user.id, role=user.role.value, settings=get_settings())
+        token = create_access_token(
+            user_id=user.id, role=user.role.value, token_version=user.token_version, settings=get_settings()
+        )
         return {"Authorization": f"Bearer {token}"}
 
     return _headers

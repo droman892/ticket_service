@@ -11,3 +11,4 @@ __pycache__/
 build/
 dist/
 
+docs/personal_notes.txt

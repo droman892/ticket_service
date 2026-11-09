@@ -1,31 +1,60 @@
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..core.security import hash_password
+from ..core.security import hash_password, verify_password
 from ..models import User
 from ..schemas.user import UserCreate, UserUpdate
 
 
-class DuplicateUsernameError(Exception):
+class DuplicateUserError(Exception):
+    """Username or email already belongs to another account. `field` is
+    "username", "email", or None if the clashing constraint is unknown."""
+
+    def __init__(self, field: str | None) -> None:
+        self.field = field
+
+
+_FIELD_BY_CONSTRAINT = {"ix_users_username": "username", "ix_users_email": "email"}
+
+
+def _conflicting_field(exc: IntegrityError) -> str | None:
+    # asyncpg's UniqueViolationError (the driver error SQLAlchemy wraps)
+    # names the violated constraint. Reaching into it is driver-specific,
+    # so anything unexpected degrades to "unknown field", never a crash.
+    constraint = getattr(exc.orig.__cause__, "constraint_name", None) if exc.orig else None
+    return _FIELD_BY_CONSTRAINT.get(constraint) if isinstance(constraint, str) else None
+
+
+class IncorrectPasswordError(Exception):
     pass
+
+
+def set_password(user: User, password: str) -> None:
+    """The only place a password changes. Bumping token_version here means
+    every path (self-service, admin, reset code) revokes existing tokens,
+    and a new path can't forget to."""
+    user.password_hash = hash_password(password)
+    user.token_version += 1
 
 
 async def create_user(session: AsyncSession, data: UserCreate) -> User:
     user = User(
         username=data.username,
+        email=data.email,
         password_hash=hash_password(data.password),
         role=data.role,
     )
     session.add(user)
     try:
         # Flushing (not just adding) is what actually sends the INSERT and
-        # lets the DB's unique constraint on username reject a duplicate —
-        # the constraint, not a pre-check, is the real safeguard (a
-        # pre-check has a race between two concurrent requests).
+        # lets the DB's unique constraints on username and email reject a
+        # duplicate — the constraint, not a pre-check, is the real
+        # safeguard (a pre-check has a race between two concurrent
+        # requests).
         await session.flush()
-    except IntegrityError:
+    except IntegrityError as exc:
         await session.rollback()
-        raise DuplicateUsernameError()
+        raise DuplicateUserError(_conflicting_field(exc))
 
     await session.commit()
     await session.refresh(user)
@@ -33,13 +62,29 @@ async def create_user(session: AsyncSession, data: UserCreate) -> User:
 
 
 async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> User:
+    if data.email is not None:
+        user.email = data.email
     if data.role is not None:
         user.role = data.role
     if data.is_active is not None:
         user.is_active = data.is_active
     if data.password is not None:
-        user.password_hash = hash_password(data.password)
+        set_password(user, data.password)
+
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise DuplicateUserError(_conflicting_field(exc))
 
     await session.commit()
     await session.refresh(user)
     return user
+
+
+async def change_own_password(session: AsyncSession, user: User, current_password: str, new_password: str) -> None:
+    if not verify_password(current_password, user.password_hash):
+        raise IncorrectPasswordError()
+
+    set_password(user, new_password)
+    await session.commit()

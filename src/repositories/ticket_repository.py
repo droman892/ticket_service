@@ -24,6 +24,11 @@ async def get_by_id(session: AsyncSession, ticket_id: int) -> Ticket | None:
     return await session.get(Ticket, ticket_id)
 
 
+async def get_by_ticket_id(session: AsyncSession, ticket_id: str) -> Ticket | None:
+    result = await session.execute(select(Ticket).where(Ticket.ticket_id == ticket_id))
+    return result.scalar_one_or_none()
+
+
 async def get_existing_ticket_ids(session: AsyncSession, ticket_ids: list[str]) -> set[str]:
     """One query for however many ids a whole CSV import needs checked,
     instead of one query per row — matters for the 10,000-row NFR."""

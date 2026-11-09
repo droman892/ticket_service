@@ -66,11 +66,15 @@ async def test_duplicate_ticket_id_fails_409(
 ) -> None:
     agent = await make_user(username="agent1", role=Role.AGENT)
     headers = auth_headers(agent)
-    await client.post("/tickets", json=VALID_PAYLOAD, headers=headers)
+    existing = (await client.post("/tickets", json=VALID_PAYLOAD, headers=headers)).json()
 
     response = await client.post("/tickets", json=VALID_PAYLOAD, headers=headers)
 
     assert response.status_code == 409
+    assert response.json() == {
+        "detail": "ticket_id already exists",
+        "errors": [{"field": "ticket_id", "value": "123456789", "existing_id": existing["id"]}],
+    }
 
 
 async def test_invalid_ticket_id_format_fails_422(
@@ -215,6 +219,10 @@ async def test_closed_ticket_cannot_be_patched_even_by_an_admin(
     )
 
     assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Ticket is closed and cannot be edited",
+        "errors": [{"field": "status", "value": "closed", "existing_id": created["id"]}],
+    }
 
 
 async def test_update_nonexistent_ticket_returns_404(

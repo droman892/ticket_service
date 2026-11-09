@@ -1,0 +1,249 @@
+import re
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+
+from httpx import AsyncClient
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.models import PasswordResetToken, Role, User
+from tests.conftest import SentEmail
+
+
+def _code_from(email: SentEmail) -> str:
+    match = re.search(r"Reset code: (\S+)", email.body)
+    assert match is not None, email.body
+    return match.group(1)
+
+
+async def _login(client: AsyncClient, username: str, password: str) -> int:
+    response = await client.post("/auth/login", json={"username": username, "password": password})
+    return response.status_code
+
+
+# --- change password (logged in) ---
+
+
+async def test_user_can_change_their_own_password_and_is_logged_out_everywhere(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    agent = await make_user(username="agent1", role=Role.AGENT, password="old-password")
+    headers = auth_headers(agent)
+
+    response = await client.post(
+        "/auth/change-password",
+        json={"current_password": "old-password", "new_password": "new-password"},
+        headers=headers,
+    )
+
+    assert response.status_code == 204
+    assert (await client.get("/tickets", headers=headers)).status_code == 401
+    assert await _login(client, "agent1", "old-password") == 401
+    assert await _login(client, "agent1", "new-password") == 200
+
+
+async def test_admin_can_change_their_own_password_the_same_way(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN, password="old-password")
+
+    response = await client.post(
+        "/auth/change-password",
+        json={"current_password": "old-password", "new_password": "new-password"},
+        headers=auth_headers(admin),
+    )
+
+    assert response.status_code == 204
+    assert await _login(client, "admin1", "new-password") == 200
+
+
+async def test_change_password_rejects_a_wrong_current_password(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    agent = await make_user(username="agent1", password="old-password")
+    headers = auth_headers(agent)
+
+    response = await client.post(
+        "/auth/change-password",
+        json={"current_password": "a-wrong-guess", "new_password": "new-password"},
+        headers=headers,
+    )
+
+    assert response.status_code == 400
+    assert (await client.get("/tickets", headers=headers)).status_code == 200
+    assert await _login(client, "agent1", "old-password") == 200
+
+
+async def test_change_password_enforces_the_password_rules(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    agent = await make_user(username="agent1", password="old-password")
+
+    response = await client.post(
+        "/auth/change-password",
+        json={"current_password": "old-password", "new_password": "short"},
+        headers=auth_headers(agent),
+    )
+
+    assert response.status_code == 422
+
+
+async def test_change_password_requires_login(client: AsyncClient) -> None:
+    response = await client.post(
+        "/auth/change-password", json={"current_password": "old-password", "new_password": "new-password"}
+    )
+
+    assert response.status_code == 401
+
+
+# --- forgot password: request a code ---
+
+
+async def test_reset_request_emails_a_code_to_an_active_user(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], outbox: list[SentEmail]
+) -> None:
+    await make_user(username="agent1", email="agent1@example.com")
+
+    response = await client.post("/auth/password-reset/request", json={"email": "Agent1@Example.com"})
+
+    assert response.status_code == 202
+    assert len(outbox) == 1
+    assert outbox[0].to == "agent1@example.com"
+    assert _code_from(outbox[0])
+
+
+async def test_reset_request_looks_identical_whether_or_not_the_account_exists(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], outbox: list[SentEmail]
+) -> None:
+    await make_user(username="agent1", email="agent1@example.com")
+    await make_user(username="gone", email="gone@example.com", is_active=False)
+
+    known = await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+    unknown = await client.post("/auth/password-reset/request", json={"email": "nobody@example.com"})
+    deactivated = await client.post("/auth/password-reset/request", json={"email": "gone@example.com"})
+
+    assert known.status_code == unknown.status_code == deactivated.status_code == 202
+    assert known.json() == unknown.json() == deactivated.json()
+    assert [email.to for email in outbox] == ["agent1@example.com"]
+
+
+async def test_reset_code_is_stored_hashed_not_in_plaintext(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_user: Callable[..., Awaitable[User]],
+    outbox: list[SentEmail],
+) -> None:
+    await make_user(username="agent1", email="agent1@example.com")
+
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+
+    stored_hashes = (await db_session.execute(select(PasswordResetToken.token_hash))).scalars().all()
+    assert len(stored_hashes) == 1
+    assert stored_hashes[0] != _code_from(outbox[0])
+
+
+# --- forgot password: redeem the code ---
+
+
+async def test_reset_code_sets_a_new_password_and_logs_the_user_out_everywhere(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+    outbox: list[SentEmail],
+) -> None:
+    agent = await make_user(username="agent1", email="agent1@example.com", password="old-password")
+    old_headers = auth_headers(agent)
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+
+    response = await client.post(
+        "/auth/password-reset/confirm", json={"code": _code_from(outbox[0]), "new_password": "new-password"}
+    )
+
+    assert response.status_code == 204
+    assert await _login(client, "agent1", "new-password") == 200
+    assert await _login(client, "agent1", "old-password") == 401
+    assert (await client.get("/tickets", headers=old_headers)).status_code == 401
+
+
+async def test_reset_code_works_only_once(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], outbox: list[SentEmail]
+) -> None:
+    await make_user(username="agent1", email="agent1@example.com")
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+    code = _code_from(outbox[0])
+
+    first = await client.post("/auth/password-reset/confirm", json={"code": code, "new_password": "new-password"})
+    second = await client.post("/auth/password-reset/confirm", json={"code": code, "new_password": "another-password"})
+
+    assert first.status_code == 204
+    assert second.status_code == 400
+    assert await _login(client, "agent1", "new-password") == 200
+
+
+async def test_requesting_a_new_code_invalidates_the_previous_one(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], outbox: list[SentEmail]
+) -> None:
+    await make_user(username="agent1", email="agent1@example.com")
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+    older, newer = _code_from(outbox[0]), _code_from(outbox[1])
+
+    stale = await client.post("/auth/password-reset/confirm", json={"code": older, "new_password": "new-password"})
+    fresh = await client.post("/auth/password-reset/confirm", json={"code": newer, "new_password": "new-password"})
+
+    assert stale.status_code == 400
+    assert fresh.status_code == 204
+
+
+async def test_expired_reset_code_is_rejected(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_user: Callable[..., Awaitable[User]],
+    outbox: list[SentEmail],
+) -> None:
+    await make_user(username="agent1", email="agent1@example.com", password="old-password")
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+    await db_session.execute(
+        update(PasswordResetToken).values(expires_at=datetime.now(timezone.utc) - timedelta(minutes=1))
+    )
+
+    response = await client.post(
+        "/auth/password-reset/confirm", json={"code": _code_from(outbox[0]), "new_password": "new-password"}
+    )
+
+    assert response.status_code == 400
+    assert await _login(client, "agent1", "old-password") == 200
+
+
+async def test_reset_code_is_rejected_if_the_account_was_deactivated_after_it_was_sent(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_user: Callable[..., Awaitable[User]],
+    outbox: list[SentEmail],
+) -> None:
+    agent = await make_user(username="agent1", email="agent1@example.com")
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+    agent.is_active = False
+    await db_session.flush()
+
+    response = await client.post(
+        "/auth/password-reset/confirm", json={"code": _code_from(outbox[0]), "new_password": "new-password"}
+    )
+
+    assert response.status_code == 400
+
+
+async def test_unknown_reset_code_is_rejected(client: AsyncClient) -> None:
+    response = await client.post(
+        "/auth/password-reset/confirm", json={"code": "made-up-code", "new_password": "new-password"}
+    )
+
+    assert response.status_code == 400

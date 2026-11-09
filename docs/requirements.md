@@ -12,7 +12,7 @@ Status: locked. The implementation follows this specification.
 - Create/update responses return the full ticket object (not just an id).
 - CSV import is admin-only.
 - A ticket can be created unassigned (`assigned_agent_id = null`); assignment can happen later via an admin update.
-- An admin sets a new user's initial password directly on creation — no email/invite flow (none in scope).
+- An admin sets a new user's initial password and email address directly on creation. There is no invite flow. Email is used only to deliver password reset codes (FR24).
 - Once a ticket is `closed`, it is 100% immutable — no field, including `assigned_agent_id`, can change again, for anyone, including admins.
 - Bearer tokens expire after a fixed 60-minute TTL; there is no refresh-token flow in v1 — re-login on expiry.
 - CSV import file size cap is 5 MB.
@@ -27,7 +27,7 @@ Status: locked. The implementation follows this specification.
 - **NOT do:**
   - Edit or reassign a ticket assigned to another agent, or an unassigned ticket, until an admin assigns it to them.
   - Edit any field of a `closed` ticket, ever.
-  - Create, edit, deactivate, or delete any user account, including their own.
+  - Create, edit, deactivate, or delete any user account, including their own. The one exception is changing their own password (FR23, FR24).
   - Change their own role.
   - Bulk-import CSVs (admin-only, confirmed).
   - Reassign a ticket to a different agent (reassignment is an admin action).
@@ -49,13 +49,15 @@ Status: locked. The implementation follows this specification.
 3. **Agent updates their own ticket.** An agent moves a ticket they're assigned to from `in_progress` to `closed`. The update succeeds and the closed ticket is returned.
 4. **Agent tries to touch someone else's ticket.** An agent attempts to update a ticket assigned to a different agent. Request is rejected with 403, ticket is unchanged.
 5. **Agent tries to reopen a closed ticket.** An agent attempts to move a `closed` ticket back to `open` or `in_progress`. Request is rejected with 409 (conflict with current state), ticket is unchanged.
-6. **Admin creates a user.** An admin submits a new username, role (`agent`/`admin`), and initial password. The account is created and can log in immediately.
+6. **Admin creates a user.** An admin submits a new username, email address, role (`agent`/`admin`), and initial password. The account is created and can log in immediately.
 7. **Admin deactivates an agent.** An admin deactivates an agent who has 12 assigned tickets. The agent can no longer log in; their existing tickets remain assigned to them (read-only via that agent) until an admin reassigns them (see FR21).
 8. **Admin reassigns a ticket.** An admin moves a ticket from one agent to another; the new agent can now edit it, the old agent can no longer.
 9. **Admin bulk-imports a CSV.** An admin uploads a CSV of tickets. Rows are validated; valid, non-duplicate rows are inserted; rows with a duplicate `ticket_id` or a validation failure are skipped and reported individually. The response includes counts and a per-row reason for every skipped row.
 10. **Anyone gets a summary.** A logged-in user (agent or admin) requests ticket counts grouped by status, priority, and customer, for all tickets they can see.
 11. **Agent lists/filters their queue.** An agent requests page 1 of tickets filtered to `status=open`, sorted by `priority` descending, to triage their day.
 12. **Ops health check.** An unauthenticated monitoring probe hits a health endpoint and gets a fast 200 confirming the API and DB connection are alive.
+13. **User changes their password.** A logged-in agent or admin submits their current password and a new one. The password changes, and every token they hold (including the one used for the request) stops working, so they log in again.
+14. **User forgot their password.** A user submits their email address and receives a one-time reset code by email. They send the code with a new password, the password changes, and any tokens they still hold stop working.
 
 ## 3. Functional requirements
 
@@ -85,14 +87,14 @@ Status: locked. The implementation follows this specification.
 ### Import
 13. `POST /tickets/import` (admin-only) accepts a CSV, max size 5 MB — large enough for tens of thousands of rows, small enough to validate synchronously without a background job.
 14. Each row is validated with the same rules as ticket creation; a row whose `ticket_id` already exists in the DB, or duplicates a `ticket_id` earlier in the same file, is skipped as a conflict.
-15. The import response is a single JSON body, HTTP status `200`, reporting: total rows read, count inserted, count skipped, and a list of `{row_number, ticket_id, reason}` for every skipped row — never a bare pass/fail for the whole file, since partial success is the normal case.
+15. The import response is a single JSON body, HTTP status `200`, reporting: total rows read, count inserted, count skipped, and a list of `{row_number, ticket_id, reason}` for every skipped row (`row_number` is the spreadsheet row, counting the header as row 1, and `reason` is plain English rather than a regex or type name) — never a bare pass/fail for the whole file, since partial success is the normal case.
 16. An import file that fails to parse as CSV at all (bad structure, wrong headers) fails the whole request `422` before any rows are inserted.
 
 ### Summaries
 17. `GET /tickets/summary` (both roles — §1 confirms both see all tickets) returns counts grouped by `status`, by `priority`, and by `customer`, computed over every ticket the caller can see. Since both roles currently see all tickets, agent and admin summaries are identical in v1; add a `?scope=mine` param later if agent-scoped summaries become a real need.
 
 ### Users
-18. `POST /users` (admin-only) creates a user with username, password, role; fails `409` on duplicate username.
+18. `POST /users` (admin-only) creates a user with username, password, role; fails `409` on duplicate username or email. `email` is required, stored lowercased, and unique regardless of case. `GET /users` (admin-only) lists every account, including deactivated ones, ordered by `id` and without pagination, since a support team's user count stays small.
 19. `PATCH /users/{id}` (admin-only) can change role or deactivate/reactivate a user. There is no `DELETE /users/{id}` endpoint — accounts are deactivated, never removed, so ticket history always resolves to a real (if inactive) account.
 20. A deactivated user's login attempt fails `401` (same generic message as bad credentials, not "account disabled" — avoid confirming account existence/state to a caller who may not still be authorized).
 21. A deactivated agent's existing tickets are **not** reassigned automatically; they remain assigned to that agent (queryable, visible in summaries) but are effectively frozen since the agent can no longer log in to edit them — an admin can still reassign or edit them (see §2 use case 7).
@@ -100,10 +102,16 @@ Status: locked. The implementation follows this specification.
 ### Health/ops
 22. `GET /health` requires no auth, returns `200` with a body confirming API liveness and DB connectivity (e.g. a trivial `SELECT 1`), and fails `503` if the DB is unreachable.
 
+### Passwords
+23. `POST /auth/change-password` (any logged-in user) takes `current_password` and `new_password`. A wrong current password fails `400` and changes nothing, so a stolen token alone cannot take over an account. Success returns `204`.
+24. `POST /auth/password-reset/request` (no auth) takes an `email` and always returns `202` with the same body, whether or not an active account uses that address, so the endpoint cannot be used to discover accounts. When one does, a single-use code valid for 30 minutes is emailed to it, and any earlier unused code for that account stops working.
+25. `POST /auth/password-reset/confirm` (no auth) takes the `code` and a `new_password`. An unknown, expired, already used, or deactivated-account code fails `400` with one generic message. Success returns `204`. Only a hash of each code is stored.
+26. Any password change (FR19 by an admin, FR23, FR25) invalidates every token issued to that user before the change. Tokens carry the user's `token_version`, and a change increments it.
+
 ## 4. Non-functional requirements
 
 - **Performance:** `GET /tickets` (paginated, filtered) returns in under 200ms at p95 against a 100,000-row table on local dev hardware, measured with a small `pytest` benchmark or a scripted `httpx` loop timing N requests — not a guess, an actual number captured once the schema and indexes exist. CSV import of 10,000 rows completes in under 10 seconds synchronously.
-- **Reliability/error handling:** every error response uses one consistent JSON shape (`{"detail": ..., "errors": [...]}` for validation, else `{"detail": ...}`). CSV import is transactional per batch — either all validated rows for that request are committed, or none are, on an unexpected failure mid-import (a DB error, not a row-validation failure, which is expected and reported per-row per FR15). No endpoint should be able to leave the DB in a state where a ticket exists without a valid `assigned_agent_id` reference or an invalid enum value — enforced by DB constraints, not just app-level validation, since app bugs shouldn't be able to corrupt data.
+- **Reliability/error handling:** every error response uses one consistent JSON shape (`{"detail": ..., "errors": [...]}` for validation, else `{"detail": ...}`). Each validation entry is `{field, location, message}`, where `location` is `body`, `query`, `path` or `file`, and it never echoes the submitted value, so a rejected password cannot appear in a response. A `409` also uses `errors`, listing each conflicting field as `{field, value}` plus `existing_id` when the caller can already see that resource. Tickets include it, because every user can list all tickets. User accounts never do, so a conflict names only the clashing field. CSV import is transactional per batch — either all validated rows for that request are committed, or none are, on an unexpected failure mid-import (a DB error, not a row-validation failure, which is expected and reported per-row per FR15). No endpoint should be able to leave the DB in a state where a ticket exists without a valid `assigned_agent_id` reference or an invalid enum value — enforced by DB constraints, not just app-level validation, since app bugs shouldn't be able to corrupt data.
 - **Security (headline; full detail in `docs/security.md` later):** passwords hashed with a modern algorithm (bcrypt or argon2), never logged or returned in any response. All DB access through parameterized queries/ORM — no string-built SQL. Role checks enforced server-side on every protected endpoint, not just hidden in UI (n/a here, but stated for the record). Bearer tokens only over HTTPS in any real deployment (local dev over HTTP is acceptable and should be called out as a documented gap, not a silent one).
 - **Observability:** structured (JSON) logs per request capturing timestamp, request id, method+path, caller user id and role (never password/token), status code, and latency. Import requests additionally log row counts (inserted/skipped) so an admin can audit an import after the fact without re-parsing the response body.
 - **Maintainability:** layered structure mirroring `csv_extractor`'s split (routers/services/repositories or equivalent), type hints throughout, the shared validation rules kept in one module rather than duplicated between the ticket-create path and the CSV-import path (same reasoning as `csv_extractor`'s `rules.py`).
@@ -140,13 +148,27 @@ Status: locked. The implementation follows this specification.
    *when* the request is submitted,
    *then* the response is `422` and includes a field-level error naming `hours`, and no ticket is created.
 
+7. **A password change logs the user out everywhere (FR23, FR26).**
+   *Given* agent A holds a valid token,
+   *when* A changes their password with the correct current password,
+   *then* the response is `204`, any request with the old token returns `401`, and login works only with the new password.
+
+8. **A reset request does not reveal whether an account exists (FR24).**
+   *Given* `agent1@example.com` belongs to an active account and `nobody@example.com` belongs to none,
+   *when* a reset is requested for each,
+   *then* both return `202` with the same body, and exactly one email is sent, to `agent1@example.com`.
+
+9. **A reset code works once (FR25).**
+   *Given* a user has received a reset code,
+   *when* they redeem it, and then the same code is submitted again,
+   *then* the first request returns `204` and the second returns `400`, leaving the password set by the first.
+
 ## 6. Non-goals (explicit)
 
 - Frontend UI (API only).
 - Cloud deployment (local/Docker only for this project).
-- Self-service password reset (admins set/change passwords directly — see §2 use case 6).
-- Rate limiting / brute-force lockout on login (documented gap, not solved here).
-- Real-time notifications (websockets, push, email).
+- Rate limiting / brute-force lockout on login or on password reset requests (documented gap, not solved here). Repeated reset requests can flood a user's inbox, although each new code cancels the previous one.
+- Real-time notifications about tickets (websockets, push, email).
 - Multi-tenancy (single organization/dataset).
 - Ticket comments or full change-history/audit trail (only current state is stored; "what changed and when" is not tracked in v1).
 - Soft delete: there is no delete endpoint for tickets or hard-delete for users at all in v1 — users are deactivated, never removed (FR19-21); tickets are permanent once created. Revisit only if a real need shows up.

@@ -107,5 +107,5 @@ async def test_partial_success_reports_errors_and_only_inserts_valid_rows(
     assert body["inserted"] == 1
     assert body["skipped"] == 2
     reasons_by_row = {e["row_number"]: e["reason"] for e in body["errors"]}
-    assert "already exists" in reasons_by_row[2]
-    assert 3 in reasons_by_row
+    assert "already exists" in reasons_by_row[3]
+    assert reasons_by_row[4] == "ticket_id: must be exactly 9 digits"

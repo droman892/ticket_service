@@ -19,14 +19,16 @@ from ..schemas.ticket_import import ImportResult
 from ..services.ticket_import_service import MalformedCsvError, import_tickets_csv
 from ..services.ticket_lifecycle import TicketNotEditableError
 from ..services.ticket_service import DuplicateTicketIdError, InvalidAssignedAgentError, create_ticket, update_ticket
+from ..schemas.errors import FieldConflict
 from .deps import get_current_user, require_role
+from .errors import CONFLICT_RESPONSE, ConflictError, validation_error
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
 
 MAX_IMPORT_FILE_SIZE = 5 * 1024 * 1024  # 5 MB (requirements.md FR13)
 
 
-@router.post("", response_model=TicketResponse, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=TicketResponse, status_code=status.HTTP_201_CREATED, responses=CONFLICT_RESPONSE)
 async def create(
     body: TicketCreate,
     current_user: User = Depends(get_current_user),
@@ -44,10 +46,15 @@ async def create(
 
     try:
         return await create_ticket(session, body)
-    except DuplicateTicketIdError:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="ticket_id already exists")
+    except DuplicateTicketIdError as exc:
+        # existing_id is safe to return: every logged-in user can already
+        # list all tickets, so it reveals nothing the caller couldn't see.
+        raise ConflictError(
+            "ticket_id already exists",
+            [FieldConflict(field="ticket_id", value=exc.ticket_id, existing_id=exc.existing_id)],
+        )
     except InvalidAssignedAgentError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
+        raise validation_error("body", "assigned_agent_id", str(exc))
 
 
 @router.post("/import", response_model=ImportResult)
@@ -66,7 +73,7 @@ async def import_csv(
     try:
         return await import_tickets_csv(session, content)
     except MalformedCsvError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
+        raise validation_error("file", "file", str(exc))
 
 
 @router.get("/summary", response_model=TicketSummary)
@@ -126,7 +133,7 @@ async def get(
     return ticket
 
 
-@router.patch("/{ticket_id}", response_model=TicketResponse)
+@router.patch("/{ticket_id}", response_model=TicketResponse, responses=CONFLICT_RESPONSE)
 async def update(
     ticket_id: int,
     body: TicketUpdate,
@@ -149,9 +156,9 @@ async def update(
     try:
         return await update_ticket(session, ticket, body)
     except TicketNotEditableError:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Ticket is closed and cannot be edited",
+        raise ConflictError(
+            "Ticket is closed and cannot be edited",
+            [FieldConflict(field="status", value=ticket.status.value, existing_id=ticket.id)],
         )
     except InvalidAssignedAgentError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
+        raise validation_error("body", "assigned_agent_id", str(exc))

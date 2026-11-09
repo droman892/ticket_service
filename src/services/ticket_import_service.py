@@ -17,7 +17,10 @@ class MalformedCsvError(Exception):
 
 
 def _summarize_validation_error(exc: ValidationError) -> str:
-    parts = [f"{'.'.join(str(loc) for loc in err['loc'])}: {err['msg']}" for err in exc.errors()]
+    parts = [
+        f"{'.'.join(str(loc) for loc in err['loc'])}: {err['msg'].removeprefix('Value error, ')}"
+        for err in exc.errors()
+    ]
     return "; ".join(parts)
 
 
@@ -43,7 +46,11 @@ async def import_tickets_csv(session: AsyncSession, content: bytes) -> ImportRes
     # replaced.
     validated: dict[int, TicketCreate] = {}
     errors: list[ImportRowError] = []
-    for row_number, row in enumerate(rows, start=1):
+    # row_number is the spreadsheet row, with the header as row 1, so it
+    # matches what an admin sees when opening the file in Excel. It counts
+    # records rather than physical lines, so a quoted value that spans
+    # several lines still maps to one row, as it does in a spreadsheet.
+    for row_number, row in enumerate(rows, start=2):
         raw_ticket_id = (row.get("ticket_id") or "").strip()
         try:
             validated[row_number] = TicketCreate(

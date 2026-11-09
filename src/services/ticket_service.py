@@ -2,13 +2,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Role, Ticket
-from ..repositories import user_repository
+from ..repositories import ticket_repository, user_repository
 from ..schemas.ticket import TicketCreate, TicketUpdate
 from .ticket_lifecycle import ensure_editable
 
 
 class DuplicateTicketIdError(Exception):
-    pass
+    def __init__(self, ticket_id: str, existing_id: int | None) -> None:
+        self.ticket_id = ticket_id
+        self.existing_id = existing_id
 
 
 class InvalidAssignedAgentError(Exception):
@@ -38,7 +40,11 @@ async def create_ticket(session: AsyncSession, data: TicketCreate) -> Ticket:
         await session.flush()
     except IntegrityError:
         await session.rollback()
-        raise DuplicateTicketIdError()
+        # Looked up after the failed insert, not before: the unique
+        # constraint stays the real guard, and this query only enriches
+        # the error for the caller.
+        existing = await ticket_repository.get_by_ticket_id(session, data.ticket_id)
+        raise DuplicateTicketIdError(data.ticket_id, existing.id if existing else None)
 
     await session.commit()
     await session.refresh(ticket)
