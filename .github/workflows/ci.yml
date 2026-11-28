@@ -43,8 +43,13 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install
         run: python -m pip install -e ".[dev]"
+      # Masked before it enters the job environment, because Actions prints
+      # job environment variables in each later step's log header.
       - name: Generate JWT secret
-        run: python -c "import secrets; print('JWT_SECRET=' + secrets.token_urlsafe(48))" >> "$GITHUB_ENV"
+        run: |
+          secret="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          echo "::add-mask::$secret"
+          echo "JWT_SECRET=$secret" >> "$GITHUB_ENV"
       - name: Blocked terms in files and every commit
         run: python scripts/repo_checks.py terms --rev HEAD --history HEAD
       # Values from the event are passed as environment variables, never
@@ -164,9 +169,13 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install
         run: python -m pip install -e ".[dev]"
-      # A fresh random secret per run, written to the job environment
-      # rather than the log, so no JWT secret is ever stored in the repo.
+      # A fresh random secret per run, so no JWT secret is stored in the
+      # repo. Masked before it enters the job environment, because Actions
+      # prints job environment variables in each later step's log header.
       - name: Generate JWT secret
-        run: python -c "import secrets; print('JWT_SECRET=' + secrets.token_urlsafe(48))" >> "$GITHUB_ENV"
+        run: |
+          secret="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          echo "::add-mask::$secret"
+          echo "JWT_SECRET=$secret" >> "$GITHUB_ENV"
       - name: pytest
         run: python scripts/repo_checks.py tests
