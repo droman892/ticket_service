@@ -1,0 +1,4 @@
+# Shell scripts and Git hooks run under sh, which fails on CRLF line
+# endings, so keep them LF even on Windows checkouts.
+*.sh       text eol=lf
+.githooks/* text eol=lf

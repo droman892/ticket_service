@@ -5,9 +5,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..db import get_session
 from ..models import Role, User
 from ..repositories import user_repository
+from ..schemas.common import DbIdPath
 from ..schemas.errors import FieldConflict
 from ..schemas.user import UserCreate, UserResponse, UserUpdate
-from ..services.user_service import DuplicateUserError, create_user, update_user
+from ..services.user_service import (
+    DuplicateUserError,
+    LastAdminError,
+    create_user,
+    update_user,
+)
 from .deps import require_role
 from .errors import CONFLICT_RESPONSE, ConflictError
 
@@ -37,7 +43,7 @@ async def list_users(session: AsyncSession = Depends(get_session)) -> list[User]
 
 
 @router.patch("/{user_id}", response_model=UserResponse, responses=CONFLICT_RESPONSE)
-async def update(user_id: int, body: UserUpdate, session: AsyncSession = Depends(get_session)) -> User:
+async def update(user_id: DbIdPath, body: UserUpdate, session: AsyncSession = Depends(get_session)) -> User:
     user = await user_repository.get_by_id(session, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -46,3 +52,5 @@ async def update(user_id: int, body: UserUpdate, session: AsyncSession = Depends
         return await update_user(session, user, body)
     except DuplicateUserError as exc:
         raise _conflict(exc, body)
+    except LastAdminError as exc:
+        raise ConflictError(str(exc), [])

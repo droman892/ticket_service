@@ -4,7 +4,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..models import Role, Ticket, TicketResolution, User
 from ..repositories import ticket_repository, user_repository
 from ..schemas.ticket import ResolutionCreate, TicketCreate, TicketUpdate
-from .ticket_lifecycle import check_assignment, check_status_change, ensure_editable, status_after_decision
+from .ticket_lifecycle import (
+    check_assignment,
+    check_status_change,
+    ensure_editable,
+    status_after_decision,
+)
 
 
 class DuplicateTicketIdError(Exception):
@@ -18,9 +23,12 @@ class InvalidAssignedAgentError(Exception):
 
 
 async def _validate_assigned_agent(session: AsyncSession, agent_id: int) -> None:
+    # Active as well as an agent: a deactivated agent can't log in, so a
+    # ticket handed to them could only sit there (FR21 covers tickets they
+    # already held, not new assignments).
     user = await user_repository.get_by_id(session, agent_id)
-    if user is None or user.role is not Role.AGENT:
-        raise InvalidAssignedAgentError(f"assigned_agent_id {agent_id} does not reference an existing agent")
+    if user is None or user.role is not Role.AGENT or not user.is_active:
+        raise InvalidAssignedAgentError(f"assigned_agent_id {agent_id} does not reference an active agent")
 
 
 async def create_ticket(session: AsyncSession, data: TicketCreate) -> Ticket:

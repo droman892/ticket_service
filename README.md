@@ -59,7 +59,10 @@ Requires Python 3.13 and Docker Desktop (for local PostgreSQL and a local mail c
 python -m venv .venv
 .venv\Scripts\pip install -e ".[dev]"
 copy .env.example .env   # then fill in real values — never commit .env
+git config core.hooksPath .githooks
 ```
+
+The last line turns on the Git hooks in `.githooks/`, which run the quality gates described under [Tests](#tests) before each commit and push.
 
 **2. Start the Docker engine.** Open Docker Desktop and wait until it reports "Engine running". `docker version` should then print both a Client and a Server section. An error under Server means the engine has not finished starting.
 
@@ -172,11 +175,32 @@ Requires the Postgres container to be running (`docker compose up -d db`) — th
 .venv\Scripts\python -m mypy
 ```
 
+### Quality gates
+
+Every gate lives once in `scripts/repo_checks.py`. The Git hooks and GitHub Actions (`.github/workflows/ci.yml`) both call it, so a commit meets the same rules on a laptop as on GitHub. Run any gate by hand with `.venv\Scripts\python scripts/repo_checks.py <gate>`.
+
+| Gate | What fails it | pre-commit | pre-push | CI |
+|---|---|---|---|---|
+| `terms` | Blocked third-party tool names or co-author trailers in files, paths, commit messages, author identities, branch names, pull requests or repository metadata | staged files and message | pushed commits and refs | full tree and history |
+| `secrets` | Keys, tokens, credentials in URLs, high-entropy values in secret-named variables, and files such as `.env` or `*.pem` | staged files | pushed tree | tree, plus gitleaks over all history |
+| `lint` | Ruff findings, including leftover `print()` and `breakpoint()` calls | yes | yes | yes |
+| `typecheck` | mypy errors | | yes | yes |
+| `build` | Inconsistent dependencies, a module that does not compile, an app that does not import, or more than one migration head | | yes | yes |
+| `docs` | A setting missing from `.env.example`, an API route missing from the docs, or a file path, link or ADR in the docs that does not exist | | yes | yes |
+| `audit` | A dependency with a known vulnerability (pip-audit) | | yes | yes, and every Monday |
+| `tests` | Any failing test | | yes | yes |
+
+The pre-push hook runs every gate even after one fails, so a single run lists everything to fix. It ends with a desktop notification that says whether the push went ahead. A full run takes about a minute, mostly the test suite. CI runs the tests against a throwaway PostgreSQL service container with a JWT secret generated for that run. The audit also runs every Monday, because new advisories are published against versions that have not changed. `--no-verify` skips a hook, but CI runs the same gates, so it only moves the failure to GitHub.
+
+The blocked terms are stored as SHA-256 digests, so the list does not appear in the repository itself. `scripts/repo_checks.py hash-term <word>` prints the digest to add a new one.
+
 ## Security notes
 
 Full detail will live in `docs/security.md` once there's an API surface to review; headline expectations are captured in `docs/requirements.md` §4 (password hashing, parameterized queries only, server-side role checks, no secrets in code/logs/README).
 
 Password reset follows ADR 0002. The reset request endpoint answers identically whether or not an account exists and sends its email in the background, so neither the response nor its timing reveals which addresses are registered. Reset codes are random, single-use, expire after 30 minutes, and are stored only as SHA-256 hashes. Each access token carries the user's `token_version`, which every password change increments, so a change revokes all earlier tokens instead of leaving them valid until expiry. Mailpit's ports are bound to `127.0.0.1` because its inbox holds live reset codes.
+
+Dependencies are checked against the PyPI and OSV advisory databases with `pip-audit`, both in CI on a fresh install and in the pre-push hook on the local `.venv`. Any finding fails the check. An advisory can be accepted only by adding it to `ACCEPTED_ADVISORIES` in `scripts/repo_checks.py` with the reason and a date to revisit, so every exception is visible in review. Secrets are blocked before a commit is created, again before a push, and in CI, where gitleaks also scans the whole history. CI actions are pinned to commit SHAs, and the workflow token is read-only.
 
 ## Limitations
 

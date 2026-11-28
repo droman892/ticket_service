@@ -24,18 +24,47 @@ async def get_by_id(session: AsyncSession, ticket_id: int) -> Ticket | None:
     return await session.get(Ticket, ticket_id)
 
 
+async def get_by_id_for_update(session: AsyncSession, ticket_id: int) -> Ticket | None:
+    """Loads the ticket and locks its row until the transaction ends.
+
+    Every write path reads the ticket, checks rules against what it read
+    (ownership, status), then writes. Without the lock, a second request
+    can commit between that check and the write, and the first request
+    then acts on a ticket that no longer looks the way it checked: two
+    contradictory resolution decisions both apply, or an agent edits a
+    ticket that was reassigned away from them. With it, the second request
+    waits here and then reads the committed state.
+
+    populate_existing refreshes a copy the session may already hold, so
+    the checks never run against a stale in-memory version."""
+    result = await session.execute(
+        select(Ticket).where(Ticket.id == ticket_id).with_for_update().execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
 async def get_by_ticket_id(session: AsyncSession, ticket_id: str) -> Ticket | None:
     result = await session.execute(select(Ticket).where(Ticket.ticket_id == ticket_id))
     return result.scalar_one_or_none()
 
 
-async def get_many_by_ticket_id(session: AsyncSession, ticket_ids: list[str]) -> dict[str, Ticket]:
+async def get_many_by_ticket_id(
+    session: AsyncSession, ticket_ids: list[str], *, for_update: bool = False
+) -> dict[str, Ticket]:
     """One query for however many tickets a whole CSV import needs, instead
     of one query per row, which matters for the 10,000-row NFR. Returns
-    full rows (not just ids) because update mode changes them in place."""
+    full rows (not just ids) because update mode changes them in place.
+
+    for_update locks the rows (see get_by_id_for_update), for an import
+    that changes them. ORDER BY id makes every caller lock rows in the same
+    order, so two overlapping imports wait for each other instead of
+    deadlocking."""
     if not ticket_ids:
         return {}
-    result = await session.execute(select(Ticket).where(Ticket.ticket_id.in_(ticket_ids)))
+    statement = select(Ticket).where(Ticket.ticket_id.in_(ticket_ids))
+    if for_update:
+        statement = statement.order_by(Ticket.id).with_for_update().execution_options(populate_existing=True)
+    result = await session.execute(statement)
     return {ticket.ticket_id: ticket for ticket in result.scalars().all()}
 
 

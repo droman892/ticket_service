@@ -1,7 +1,7 @@
 import hashlib
 import secrets
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,7 +35,7 @@ async def issue_reset_code(session: AsyncSession, email: str, settings: Settings
     if user is None or not user.is_active:
         return None
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     # Only the newest code works. An older email sitting in an inbox
     # stops being useful the moment a new one is requested.
     await password_reset_token_repository.mark_all_unused_as_used(session, user.id, now)
@@ -53,8 +53,8 @@ async def issue_reset_code(session: AsyncSession, email: str, settings: Settings
 
 
 async def redeem_reset_code(session: AsyncSession, code: str, new_password: str) -> None:
-    token = await password_reset_token_repository.get_by_token_hash(session, _hash_code(code))
-    now = datetime.now(timezone.utc)
+    token = await password_reset_token_repository.get_by_token_hash_for_update(session, _hash_code(code))
+    now = datetime.now(UTC)
     if token is None or token.used_at is not None or token.expires_at <= now:
         raise InvalidResetCodeError()
 
@@ -62,6 +62,6 @@ async def redeem_reset_code(session: AsyncSession, code: str, new_password: str)
     if user is None or not user.is_active:
         raise InvalidResetCodeError()
 
-    set_password(user, new_password)
+    await set_password(user, new_password)
     await password_reset_token_repository.mark_all_unused_as_used(session, user.id, now)
     await session.commit()

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Blocked terms and co-author trailers in the commit message ($1).
+exec sh "$(git rev-parse --show-toplevel)/.githooks/run-check.sh" commit-msg "$1"

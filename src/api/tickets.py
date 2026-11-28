@@ -1,4 +1,5 @@
 from decimal import Decimal
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -6,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..db import get_session
 from ..models import Priority, Role, Status, Ticket, User
 from ..repositories import ticket_repository
+from ..schemas.common import DbId, DbIdPath, DbText
+from ..schemas.errors import FieldConflict
 from ..schemas.ticket import (
     ResolutionCreate,
     SortField,
@@ -26,13 +29,19 @@ from ..services.ticket_service import (
     record_resolution,
     update_ticket,
 )
-from ..schemas.errors import FieldConflict
 from .deps import get_current_user, require_role
 from .errors import CONFLICT_RESPONSE, ConflictError, validation_error
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
 
 MAX_IMPORT_FILE_SIZE = 5 * 1024 * 1024  # 5 MB (requirements.md FR13)
+
+# OFFSET is a BIGINT, and (page - 1) * page_size must fit in it, so this is
+# the largest page that can be asked for at the maximum page size.
+MAX_PAGE = (2**63 - 1) // 100
+
+# A text filter compared against a text column, so it can't hold NUL.
+TextFilter = Annotated[DbText | None, Query()]
 
 
 @router.post("", response_model=TicketResponse, status_code=status.HTTP_201_CREATED, responses=CONFLICT_RESPONSE)
@@ -71,7 +80,9 @@ async def import_csv(
     current_user: User = Depends(require_role(Role.ADMIN)),
     session: AsyncSession = Depends(get_session),
 ) -> ImportResult:
-    content = await file.read()
+    # Reads at most one byte past the limit, so an oversized upload is
+    # refused without ever holding the whole file in memory.
+    content = await file.read(MAX_IMPORT_FILE_SIZE + 1)
     if len(content) > MAX_IMPORT_FILE_SIZE:
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
@@ -100,15 +111,15 @@ async def summary(
 async def list_tickets(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
-    ticket_id: str | None = Query(default=None),
-    customer: str | None = Query(default=None),
+    ticket_id: TextFilter = None,
+    customer: TextFilter = None,
     priority: Priority | None = Query(default=None),
     status_: Status | None = Query(default=None, alias="status"),
     hours: Decimal | None = Query(default=None),
-    assigned_agent_id: int | None = Query(default=None),
+    assigned_agent_id: Annotated[DbId | None, Query()] = None,
     sort: SortField = Query(default="created_at"),
     order: SortOrder = Query(default="desc"),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=30, ge=1, le=100),
 ) -> TicketPage:
     items, total = await ticket_repository.list_tickets(
@@ -131,7 +142,7 @@ async def list_tickets(
 
 @router.get("/{ticket_id}", response_model=TicketResponse)
 async def get(
-    ticket_id: int,
+    ticket_id: DbIdPath,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> Ticket:
@@ -143,7 +154,7 @@ async def get(
 
 @router.patch("/{ticket_id}", response_model=TicketResponse, responses=CONFLICT_RESPONSE)
 async def update(
-    ticket_id: int,
+    ticket_id: DbIdPath,
     body: TicketUpdate,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
@@ -167,7 +178,7 @@ async def update(
     "/{ticket_id}/resolution", response_model=TicketResponse, responses=CONFLICT_RESPONSE
 )
 async def resolve(
-    ticket_id: int,
+    ticket_id: DbIdPath,
     body: ResolutionCreate,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
@@ -183,8 +194,9 @@ async def resolve(
 
 async def _get_ticket_to_edit(session: AsyncSession, ticket_id: int, current_user: User) -> Ticket:
     """404 if it doesn't exist, 403 if an agent doesn't own it. Admins may
-    edit any ticket."""
-    ticket = await ticket_repository.get_by_id(session, ticket_id)
+    edit any ticket. The row stays locked until the request commits, so the
+    ownership and lifecycle checks still hold when the change is written."""
+    ticket = await ticket_repository.get_by_id_for_update(session, ticket_id)
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
     if current_user.role is Role.AGENT and ticket.assigned_agent_id != current_user.id:

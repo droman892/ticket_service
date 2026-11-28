@@ -1,6 +1,11 @@
 from functools import lru_cache
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# The value shipped in .env.example. Long enough to pass the length check,
+# so it is refused by name.
+_EXAMPLE_JWT_SECRET = "changeme-generate-a-long-random-secret"
 
 
 class Settings(BaseSettings):
@@ -14,7 +19,10 @@ class Settings(BaseSettings):
 
     database_url: str
     test_database_url: str
-    jwt_secret: str
+    # HS256 is only as strong as its key. 32 bytes matches the hash output
+    # (RFC 7518, section 3.2). Anything shorter, or the placeholder from
+    # .env.example, can be brute-forced from a single captured token.
+    jwt_secret: str = Field(min_length=32)
     jwt_ttl_minutes: int = 60
     password_reset_ttl_minutes: int = 30
 
@@ -29,6 +37,13 @@ class Settings(BaseSettings):
     smtp_username: str | None = None
     smtp_password: str | None = None
     smtp_starttls: bool = False
+
+    @field_validator("jwt_secret")
+    @classmethod
+    def not_the_example_placeholder(cls, value: str) -> str:
+        if value == _EXAMPLE_JWT_SECRET:
+            raise ValueError("is still the .env.example placeholder. Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
+        return value
 
 
 @lru_cache

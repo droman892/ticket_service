@@ -2,9 +2,17 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from ..models import Priority, ResolutionDecision, Status
+from .common import DbId, DbText, RequiredText
 
 SortField = Literal[
     "ticket_id", "customer", "priority", "status", "hours", "assigned_agent_id", "created_at", "updated_at"
@@ -24,9 +32,9 @@ class _TicketFields(BaseModel):
     each subclass, because the two allow different values."""
 
     ticket_id: str
-    customer: str = Field(min_length=1, max_length=30)
+    customer: RequiredText = Field(max_length=30)
     priority: Priority
-    hours: Decimal = Field(ge=Decimal("0.5"), le=Decimal("40"))
+    hours: Decimal = Field(ge=Decimal("0.5"), le=Decimal(40))
 
     @field_validator("ticket_id")
     @classmethod
@@ -53,7 +61,7 @@ class TicketCreate(_TicketFields):
     # rather than silently replaced, so a client never gets a 201 for a
     # status it didn't get.
     status: Status = Status.NEW
-    assigned_agent_id: int | None = None
+    assigned_agent_id: DbId | None = None
 
     @field_validator("status")
     @classmethod
@@ -76,7 +84,7 @@ class ResolutionCreate(BaseModel):
 
     decision: ResolutionDecision
     # validate_default makes the check below run even when note is omitted.
-    note: str | None = Field(default=None, max_length=2000, validate_default=True)
+    note: DbText | None = Field(default=None, max_length=2000, validate_default=True)
 
     @field_validator("note")
     @classmethod
@@ -97,11 +105,11 @@ class TicketUpdate(BaseModel):
     to distinguish "omitted" from "explicitly set to null" (unassign) —
     a plain `is not None` check can't tell those apart."""
 
-    customer: str | None = Field(default=None, min_length=1, max_length=30)
+    customer: RequiredText | None = Field(default=None, max_length=30)
     priority: Priority | None = None
     status: Status | None = None
-    hours: Decimal | None = Field(default=None, ge=Decimal("0.5"), le=Decimal("40"))
-    assigned_agent_id: int | None = None
+    hours: Decimal | None = Field(default=None, ge=Decimal("0.5"), le=Decimal(40))
+    assigned_agent_id: DbId | None = None
 
     @field_validator("hours")
     @classmethod

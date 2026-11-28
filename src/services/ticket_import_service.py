@@ -27,9 +27,16 @@ def _summarize_validation_error(exc: ValidationError) -> str:
 
 async def import_tickets_csv(session: AsyncSession, content: bytes, mode: ImportMode = "create") -> ImportResult:
     try:
-        text = content.decode("utf-8")
+        # utf-8-sig drops the byte-order mark Excel writes at the start of
+        # a "CSV UTF-8" file. Plain utf-8 keeps it as part of the first
+        # header name, and a valid file then fails the header check.
+        text = content.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise MalformedCsvError("File is not valid UTF-8 text")
+    if "\x00" in text:
+        # PostgreSQL text can't hold NUL. A real CSV never contains one,
+        # so it means a binary file renamed to .csv.
+        raise MalformedCsvError("File contains a NUL byte")
 
     reader = csv.DictReader(io.StringIO(text))
     if reader.fieldnames is None or set(reader.fieldnames) != REQUIRED_COLUMNS:
@@ -53,6 +60,10 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
     # several lines still maps to one row, as it does in a spreadsheet.
     for row_number, row in enumerate(rows, start=2):
         raw_ticket_id = (row.get("ticket_id") or "").strip()
+        shape_error = _column_count_error(row, len(reader.fieldnames))
+        if shape_error is not None:
+            errors.append(ImportRowError(row_number=row_number, ticket_id=raw_ticket_id, reason=shape_error))
+            continue
         try:
             validated[row_number] = TicketImportRow(
                 ticket_id=row.get("ticket_id", ""),
@@ -68,7 +79,11 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
 
     # One bulk query for every ticket the file mentions, instead of one
     # query per row.
-    existing = await ticket_repository.get_many_by_ticket_id(session, [row.ticket_id for row in validated.values()])
+    # Locked in update mode, which changes these rows, so a concurrent
+    # PATCH can't slip in between the lifecycle check and the write.
+    existing = await ticket_repository.get_many_by_ticket_id(
+        session, [row.ticket_id for row in validated.values()], for_update=mode == "update"
+    )
 
     # Pass 2: apply the conflict and lifecycle rules in file order. The
     # first row for a ticket_id is the one used, and later rows for it are
@@ -110,6 +125,20 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
     return ImportResult(
         total=len(rows), inserted=len(to_insert), updated=updated, skipped=len(errors), errors=errors
     )
+
+
+def _column_count_error(row: dict[str | None, object], expected: int) -> str | None:
+    """DictReader doesn't reject a row with the wrong number of values. It
+    puts extra values in a list under the key None and fills missing ones
+    with None. An unquoted comma ("Acme, Inc") is the usual cause, and it
+    shifts every later field, so the row must be reported, not guessed at."""
+    extra = row.get(None)
+    if isinstance(extra, list):
+        return f"row has {expected + len(extra)} values but the header has {expected} columns"
+    missing = sum(1 for key, value in row.items() if key is not None and value is None)
+    if missing:
+        return f"row has {expected - missing} values but the header has {expected} columns"
+    return None
 
 
 def _new_ticket(data: TicketImportRow) -> Ticket:

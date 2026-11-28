@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fast checks on the staged changes: blocked terms and paths, secrets, lint.
+exec sh "$(git rev-parse --show-toplevel)/.githooks/run-check.sh" pre-commit

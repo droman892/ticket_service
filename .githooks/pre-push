@@ -1,0 +1,6 @@
+#!/bin/sh
+# The full gate before anything reaches GitHub: blocked terms in the pushed
+# commits and refs, secrets, lint, typecheck, build, docs, dependency
+# audit and tests, then a desktop notification with the result. Git
+# passes the refs being pushed on stdin, and run-check.sh forwards it.
+exec sh "$(git rev-parse --show-toplevel)/.githooks/run-check.sh" pre-push

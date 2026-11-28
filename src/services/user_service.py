@@ -1,8 +1,9 @@
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..core.security import hash_password, verify_password
-from ..models import User
+from ..core.security import hash_password_async, verify_password_async
+from ..models import Role, User
+from ..repositories import user_repository
 from ..schemas.user import UserCreate, UserUpdate
 
 
@@ -29,11 +30,19 @@ class IncorrectPasswordError(Exception):
     pass
 
 
-def set_password(user: User, password: str) -> None:
+class LastAdminError(Exception):
+    """The change would leave no active admin. There is no signup and no
+    other way to create one, so user management would be locked for good."""
+
+    def __init__(self) -> None:
+        super().__init__("At least one active admin must remain")
+
+
+async def set_password(user: User, password: str) -> None:
     """The only place a password changes. Bumping token_version here means
     every path (self-service, admin, reset code) revokes existing tokens,
     and a new path can't forget to."""
-    user.password_hash = hash_password(password)
+    user.password_hash = await hash_password_async(password)
     user.token_version += 1
 
 
@@ -41,7 +50,7 @@ async def create_user(session: AsyncSession, data: UserCreate) -> User:
     user = User(
         username=data.username,
         email=data.email,
-        password_hash=hash_password(data.password),
+        password_hash=await hash_password_async(data.password),
         role=data.role,
     )
     session.add(user)
@@ -61,7 +70,21 @@ async def create_user(session: AsyncSession, data: UserCreate) -> User:
     return user
 
 
+async def _ensure_an_admin_remains(session: AsyncSession, user: User, data: UserUpdate) -> None:
+    removes_admin = user.role is Role.ADMIN and user.is_active and (
+        (data.role is not None and data.role is not Role.ADMIN) or data.is_active is False
+    )
+    if not removes_admin:
+        return
+    other_admins = [admin_id for admin_id in await user_repository.lock_active_admin_ids(session) if admin_id != user.id]
+    if not other_admins:
+        raise LastAdminError()
+
+
 async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> User:
+    # Checked before any field is applied, so a refused update changes nothing.
+    await _ensure_an_admin_remains(session, user, data)
+
     if data.email is not None:
         user.email = data.email
     if data.role is not None:
@@ -69,7 +92,7 @@ async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> Us
     if data.is_active is not None:
         user.is_active = data.is_active
     if data.password is not None:
-        set_password(user, data.password)
+        await set_password(user, data.password)
 
     try:
         await session.flush()
@@ -83,8 +106,8 @@ async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> Us
 
 
 async def change_own_password(session: AsyncSession, user: User, current_password: str, new_password: str) -> None:
-    if not verify_password(current_password, user.password_hash):
+    if not await verify_password_async(current_password, user.password_hash):
         raise IncorrectPasswordError()
 
-    set_password(user, new_password)
+    await set_password(user, new_password)
     await session.commit()

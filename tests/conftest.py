@@ -1,16 +1,17 @@
-from collections.abc import Awaitable, Callable, AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
 
 import pytest
 import pytest_asyncio
-from alembic import command
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from src.config import get_settings
-from src.core.security import create_access_token, hash_password
+from alembic import command
 from src.api.deps import get_email_sender
+from src.config import get_settings
+from src.core import security
+from src.core.security import create_access_token, hash_password
 from src.db import get_session
 from src.main import app
 from src.models import Role, User
@@ -20,6 +21,19 @@ def _alembic_config(database_url: str) -> Config:
     config = Config("alembic.ini")
     config.set_main_option("sqlalchemy.url", database_url)
     return config
+
+
+@pytest.fixture(scope="session", autouse=True)
+def fast_password_hashing() -> Iterator[None]:
+    """bcrypt's lowest cost factor for the whole suite. At the production
+    factor every make_user call spends ~0.3 s hashing, which dominated the
+    suite's run time. Correctness doesn't depend on the factor, and the
+    one test that needs a slow hash (tests/concurrency/test_event_loop.py)
+    raises it for itself."""
+    original = security.BCRYPT_ROUNDS
+    security.BCRYPT_ROUNDS = 4
+    yield
+    security.BCRYPT_ROUNDS = original
 
 
 @pytest.fixture(scope="session", autouse=True)

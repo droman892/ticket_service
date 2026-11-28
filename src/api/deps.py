@@ -12,6 +12,7 @@ from ..core.security import decode_access_token
 from ..db import get_session
 from ..models import Role, User
 from ..repositories import user_repository
+from ..schemas.common import INT4_MAX
 
 # auto_error=False is required here: FastAPI's HTTPBearer, with its default
 # auto_error=True, raises 403 (not 401) when the Authorization header is
@@ -35,7 +36,10 @@ async def get_current_user(
     except InvalidTokenError:
         raise _UNAUTHORIZED
 
-    user = await user_repository.get_by_id(session, int(payload["sub"]))
+    user_id = _user_id_from(payload["sub"])
+    if user_id is None:
+        raise _UNAUTHORIZED
+    user = await user_repository.get_by_id(session, user_id)
     if user is None or not user.is_active:
         raise _UNAUTHORIZED
     # A token minted before the user's last password change carries an
@@ -44,6 +48,16 @@ async def get_current_user(
     if payload.get("ver") != user.token_version:
         raise _UNAUTHORIZED
     return user
+
+
+def _user_id_from(subject: object) -> int | None:
+    """The token's subject as a users.id, or None if it can't be one. The
+    signature proves this app issued the token, not that its claims are
+    well formed, so a bad subject fails closed with a 401 instead of a 500."""
+    if not isinstance(subject, str) or not subject.isascii() or not subject.isdigit():
+        return None
+    user_id = int(subject)
+    return user_id if 1 <= user_id <= INT4_MAX else None
 
 
 def require_role(*roles: Role) -> Callable[[User], Awaitable[User]]:

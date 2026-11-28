@@ -1,0 +1,172 @@
+name: CI
+
+# The same gates as the Git hooks in .githooks/, through the same script
+# (scripts/repo_checks.py), so skipping a hook locally only moves the
+# failure here.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Mondays at 06:00 UTC. New advisories are published against versions
+    # that have not changed, so the audit has to run even when the code
+    # does not.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+# Read-only token. No job here needs to write to the repository.
+permissions:
+  contents: read
+
+# Actions are pinned to full commit SHAs, because a tag can be moved to
+# point at different code after it has been reviewed.
+jobs:
+  checks:
+    name: Policy, lint, build, docs
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    env:
+      # The build and docs gates import the app, and Settings requires
+      # these. Nothing connects to them in this job.
+      DATABASE_URL: postgresql+asyncpg://ticket_service:ci-only@127.0.0.1:5432/ticket_service_test
+      TEST_DATABASE_URL: postgresql+asyncpg://ticket_service:ci-only@127.0.0.1:5432/ticket_service_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history, so every commit message is checked
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Generate JWT secret
+        run: python -c "import secrets; print('JWT_SECRET=' + secrets.token_urlsafe(48))" >> "$GITHUB_ENV"
+      - name: Blocked terms in files and every commit
+        run: python scripts/repo_checks.py terms --rev HEAD --history HEAD
+      # Values from the event are passed as environment variables, never
+      # spliced into the script, so a crafted title cannot run as code.
+      - name: Blocked terms in the pull request
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BRANCH: ${{ github.head_ref }}
+        run: printf '%s\n%s\n%s\n' "$PR_TITLE" "$PR_BODY" "$PR_BRANCH" | python scripts/repo_checks.py terms --stdin "pull request"
+      - name: Blocked terms in repository metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh api "repos/$GITHUB_REPOSITORY"
+          --jq '.description // "", .homepage // "", (.topics | join(" "))'
+          | python scripts/repo_checks.py terms --stdin "repository description, homepage and topics"
+      - name: Secrets in files
+        run: python scripts/repo_checks.py secrets --rev HEAD
+      - name: Lint and debug leftovers
+        run: python scripts/repo_checks.py lint
+      - name: Build
+        run: python scripts/repo_checks.py build
+      - name: Docs in sync with code
+        run: python scripts/repo_checks.py docs
+
+  secrets-history:
+    name: Secrets in history (gitleaks)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read # gitleaks lists a pull request's commits
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITLEAKS_ENABLE_COMMENTS: "false" # the token cannot write comments
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      # No lockfile and no cache, so this resolves the newest versions
+      # pyproject.toml allows, which is what a fresh clone would get today.
+      # pip is upgraded first because it is part of the audited environment.
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: pip-audit
+        run: python scripts/repo_checks.py audit
+
+  typecheck:
+    name: Type check
+    # The weekly run exists only to catch new advisories.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: mypy
+        run: python scripts/repo_checks.py typecheck
+
+  test:
+    name: Tests
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    services:
+      # Throwaway database that exists only for this job. The password is
+      # not a secret because the container is unreachable from outside the
+      # runner and is destroyed when the job ends.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ticket_service
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: ticket_service_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ticket_service -d ticket_service_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Tests only use TEST_DATABASE_URL, but Settings requires both.
+      DATABASE_URL: postgresql+asyncpg://ticket_service:ci-only@127.0.0.1:5432/ticket_service_test
+      TEST_DATABASE_URL: postgresql+asyncpg://ticket_service:ci-only@127.0.0.1:5432/ticket_service_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      # A fresh random secret per run, written to the job environment
+      # rather than the log, so no JWT secret is ever stored in the repo.
+      - name: Generate JWT secret
+        run: python -c "import secrets; print('JWT_SECRET=' + secrets.token_urlsafe(48))" >> "$GITHUB_ENV"
+      - name: pytest
+        run: python scripts/repo_checks.py tests

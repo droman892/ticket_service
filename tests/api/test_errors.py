@@ -116,7 +116,7 @@ async def test_app_level_422_for_a_bad_assignee_uses_the_same_shape(
         {
             "field": "assigned_agent_id",
             "location": "body",
-            "message": "assigned_agent_id 999999 does not reference an existing agent",
+            "message": "assigned_agent_id 999999 does not reference an active agent",
         }
     ]
 

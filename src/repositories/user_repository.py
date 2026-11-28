@@ -1,7 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import User
+from ..models import Role, User
 
 
 async def get_by_username(session: AsyncSession, username: str) -> User | None:
@@ -20,4 +20,18 @@ async def get_by_id(session: AsyncSession, user_id: int) -> User | None:
 
 async def list_all(session: AsyncSession) -> list[User]:
     result = await session.execute(select(User).order_by(User.id))
+    return list(result.scalars().all())
+
+
+async def lock_active_admin_ids(session: AsyncSession) -> list[int]:
+    """Ids of every active admin, with their rows locked until the
+    transaction ends. A plain count would let two admins who each demote
+    the other both see one other admin left and both succeed, leaving
+    none. Locking makes the second wait and then count again."""
+    result = await session.execute(
+        select(User.id)
+        .where(User.role == Role.ADMIN, User.is_active.is_(True))
+        .order_by(User.id)
+        .with_for_update()
+    )
     return list(result.scalars().all())
