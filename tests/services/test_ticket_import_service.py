@@ -12,8 +12,8 @@ def _csv(*rows: str) -> bytes:
 
 async def test_valid_rows_are_all_inserted(db_session: AsyncSession) -> None:
     content = _csv(
-        "111111111,Acme,low,open,1.5",
-        "222222222,Globex,high,closed,4.0",
+        "111111111,Acme,low,new,1.5",
+        "222222222,Globex,high,new,4.0",
     )
 
     result = await import_tickets_csv(db_session, content)
@@ -26,9 +26,9 @@ async def test_valid_rows_are_all_inserted(db_session: AsyncSession) -> None:
 
 async def test_invalid_row_is_reported_and_others_still_import(db_session: AsyncSession) -> None:
     content = _csv(
-        "111111111,Acme,low,open,1.5",
-        "not-nine-digits,Globex,high,open,1.0",
-        "333333333,Initech,medium,open,2.0",
+        "111111111,Acme,low,new,1.5",
+        "not-nine-digits,Globex,high,new,1.0",
+        "333333333,Initech,medium,new,2.0",
     )
 
     result = await import_tickets_csv(db_session, content)
@@ -46,8 +46,8 @@ async def test_duplicate_ticket_id_within_the_file_is_reported_on_the_second_occ
     db_session: AsyncSession,
 ) -> None:
     content = _csv(
-        "111111111,Acme,low,open,1.5",
-        "111111111,Acme,low,open,2.0",
+        "111111111,Acme,low,new,1.5",
+        "111111111,Acme,low,new,2.0",
     )
 
     result = await import_tickets_csv(db_session, content)
@@ -55,11 +55,11 @@ async def test_duplicate_ticket_id_within_the_file_is_reported_on_the_second_occ
     assert result.inserted == 1
     assert result.skipped == 1
     assert result.errors[0].row_number == 3
-    assert "earlier in this file" in result.errors[0].reason
+    assert result.errors[0].reason == "duplicate ticket_id: already used on row 2"
 
 
 async def test_ticket_id_already_in_the_db_is_skipped_and_not_overwritten(db_session: AsyncSession) -> None:
-    await import_tickets_csv(db_session, _csv("111111111,Original,low,open,1.5"))
+    await import_tickets_csv(db_session, _csv("111111111,Original,low,new,1.5"))
 
     result = await import_tickets_csv(db_session, _csv("111111111,Different,high,closed,4.0"))
 
@@ -69,7 +69,7 @@ async def test_ticket_id_already_in_the_db_is_skipped_and_not_overwritten(db_ses
 
 
 async def test_hours_off_step_is_reported(db_session: AsyncSession) -> None:
-    result = await import_tickets_csv(db_session, _csv("111111111,Acme,low,open,1.3"))
+    result = await import_tickets_csv(db_session, _csv("111111111,Acme,low,new,1.3"))
 
     assert result.inserted == 0
     assert result.skipped == 1
@@ -83,7 +83,7 @@ async def test_malformed_headers_raise_before_any_row_is_processed(db_session: A
 
 
 async def test_non_utf8_content_raises_malformed_csv_error(db_session: AsyncSession) -> None:
-    content = "111111111,Ación,low,open,1.5".encode("latin-1")  # non-UTF-8 byte sequence
+    content = "111111111,Ación,low,new,1.5".encode("latin-1")  # non-UTF-8 byte sequence
     content = HEADER.encode("utf-8") + content
 
     with pytest.raises(MalformedCsvError):
@@ -100,8 +100,8 @@ async def test_empty_file_with_only_a_header_imports_nothing(db_session: AsyncSe
 
 async def test_row_number_counts_records_so_a_multi_line_value_does_not_shift_it(db_session: AsyncSession) -> None:
     content = _csv(
-        '111111111,"Acme\nNorth",low,open,1.5',
-        "bad-id,Globex,high,open,1.0",
+        '111111111,"Acme\nNorth",low,new,1.5',
+        "bad-id,Globex,high,new,1.0",
     )
 
     result = await import_tickets_csv(db_session, content)

@@ -1,14 +1,14 @@
 # Requirements — ticket_service
 
-Status: locked. The implementation follows this specification.
+Status: locked. The implementation follows this specification. Revised 2026-11-15 for the expanded ticket lifecycle and the CSV import modes (see `docs/adr/0003-expanded-ticket-lifecycle.md`).
 
 ## Decisions already locked in
 
 - Roles: `agent`, `admin`. No public signup — admins create/manage all user accounts.
 - Tickets have an `assigned_agent_id`. An agent may only edit tickets assigned to them; an admin may edit or reassign any ticket.
 - `tickets.id` is a surrogate primary key (DB-generated). `ticket_id` (the 9-digit business identifier from csv_extractor) is a separate unique, indexed column.
-- CSV bulk import: a row whose `ticket_id` already exists is reported as a row-level conflict/error and skipped; the existing row is not overwritten.
-- Ticket fields carried over from csv_extractor: `ticket_id`, `customer`, `priority`, `status`, `hours` — same validation rules as `csv_extractor/src/processing/rules.py` (9-digit ticket_id, customer up to 30 chars, priority in low/medium/high, status in open/closed/in_progress, hours 0.5–40 in steps of 0.5).
+- CSV bulk import has two modes. In `create` mode (the default), a row whose `ticket_id` already exists is skipped and reported, and the existing row is never overwritten. In `update` mode, such a row overwrites the existing ticket, but only where the ticket lifecycle allows the row's status.
+- Ticket fields carried over from csv_extractor: `ticket_id`, `customer`, `priority`, `status`, `hours` — same validation rules as `csv_extractor/src/processing/rules.py` (9-digit ticket_id, customer up to 30 chars, priority in low/medium/high, hours 0.5–40 in steps of 0.5). Status is the exception, because this service has its own lifecycle (see "Ticket lifecycle") and no longer uses csv_extractor's three values.
 - Create/update responses return the full ticket object (not just an id).
 - CSV import is admin-only.
 - A ticket can be created unassigned (`assigned_agent_id = null`); assignment can happen later via an admin update.
@@ -23,7 +23,7 @@ Status: locked. The implementation follows this specification.
 
 ### Agent
 - **See:** All tickets (locked decision). All other agent accounts' names for assignment purposes, but not their credentials.
-- **Do:** Edit (status, priority, customer, hours) only tickets where `assigned_agent_id` is their own id. Create a new ticket, assigned or unassigned. List/filter/sort/paginate all tickets. Call the summary endpoint. View their own user profile.
+- **Do:** Edit (status, priority, customer, hours) only tickets where `assigned_agent_id` is their own id, and record the customer's accept/reject decision on those tickets once resolved. Create a new ticket, assigned or unassigned. List/filter/sort/paginate all tickets. Call the summary endpoint. View their own user profile.
 - **NOT do:**
   - Edit or reassign a ticket assigned to another agent, or an unassigned ticket, until an admin assigns it to them.
   - Edit any field of a `closed` ticket, ever.
@@ -45,25 +45,37 @@ Status: locked. The implementation follows this specification.
 ## 2. Use cases
 
 1. **Login.** A user submits credentials (username/email + password); on success they receive a bearer token; on failure they get a generic 401 (no "user not found" vs "wrong password" distinction, to avoid leaking which accounts exist).
-2. **Agent creates a ticket.** An agent submits `ticket_id, customer, priority, status, hours`. The ticket is validated against the shared rules, created with `status=open` (or as given, if open/in_progress), and returned in full.
-3. **Agent updates their own ticket.** An agent moves a ticket they're assigned to from `in_progress` to `closed`. The update succeeds and the closed ticket is returned.
+2. **Agent creates a ticket.** An agent submits `ticket_id, customer, priority, hours`. The ticket is validated against the shared rules, created with `status=new`, and returned in full. Sending any other status fails `422`.
+3. **Agent works and resolves their own ticket.** An agent moves a ticket they're assigned to from `open` to `in_progress`, then to `awaiting_customer` while waiting on a reply, then to `resolved`. The customer confirms the fix, the agent records that acceptance, and the ticket is closed.
 4. **Agent tries to touch someone else's ticket.** An agent attempts to update a ticket assigned to a different agent. Request is rejected with 403, ticket is unchanged.
 5. **Agent tries to reopen a closed ticket.** An agent attempts to move a `closed` ticket back to `open` or `in_progress`. Request is rejected with 409 (conflict with current state), ticket is unchanged.
 6. **Admin creates a user.** An admin submits a new username, email address, role (`agent`/`admin`), and initial password. The account is created and can log in immediately.
 7. **Admin deactivates an agent.** An admin deactivates an agent who has 12 assigned tickets. The agent can no longer log in; their existing tickets remain assigned to them (read-only via that agent) until an admin reassigns them (see FR21).
 8. **Admin reassigns a ticket.** An admin moves a ticket from one agent to another; the new agent can now edit it, the old agent can no longer.
-9. **Admin bulk-imports a CSV.** An admin uploads a CSV of tickets. Rows are validated; valid, non-duplicate rows are inserted; rows with a duplicate `ticket_id` or a validation failure are skipped and reported individually. The response includes counts and a per-row reason for every skipped row.
+9. **Admin bulk-imports a CSV.** An admin uploads a CSV of tickets. Every row is validated. New tickets (which must have status `new`) are inserted. In `create` mode a row for an existing ticket is skipped, and in `update` mode it overwrites that ticket if the lifecycle allows its status. Rows that fail any rule are skipped and reported individually, with counts and a per-row reason for every skipped row.
 10. **Anyone gets a summary.** A logged-in user (agent or admin) requests ticket counts grouped by status, priority, and customer, for all tickets they can see.
 11. **Agent lists/filters their queue.** An agent requests page 1 of tickets filtered to `status=open`, sorted by `priority` descending, to triage their day.
 12. **Ops health check.** An unauthenticated monitoring probe hits a health endpoint and gets a fast 200 confirming the API and DB connection are alive.
 13. **User changes their password.** A logged-in agent or admin submits their current password and a new one. The password changes, and every token they hold (including the one used for the request) stops working, so they log in again.
 14. **User forgot their password.** A user submits their email address and receives a one-time reset code by email. They send the code with a new password, the password changes, and any tokens they still hold stop working.
+15. **Customer rejects a resolution.** A ticket is `resolved`, but the customer reports that the fix did not work. The agent records a rejection with a note saying what still fails. The ticket returns to `in_progress`, and the note is kept with the ticket's resolution history.
 
 ## 3. Functional requirements
 
 ### Ticket lifecycle
-- Status values: `open`, `in_progress`, `closed`.
-- Allowed transitions: `open -> in_progress`, `in_progress -> open`, `open -> closed`, `in_progress -> closed`.
+- Status values, in lifecycle order: `new`, `open`, `in_progress`, `awaiting_customer`, `on_hold`, `resolved`, `closed`.
+  - `new`: the ticket has just arrived and no agent has claimed it.
+  - `open`: an agent is assigned and is reviewing the issue.
+  - `in_progress`: the agent is investigating or working on a fix.
+  - `awaiting_customer`: the agent has replied and is waiting on the customer.
+  - `on_hold`: the issue is blocked on an external team, vendor or dependency.
+  - `resolved`: the agent believes the issue is fixed and is waiting for the customer to confirm.
+  - `closed`: the ticket is permanently finished and locked.
+- Every ticket starts as `new`, whether created through `POST /tickets` or a CSV import.
+- Allowed transitions through an ordinary update (`PATCH` or an `update`-mode import) are `new -> open`, `open ->` any of the three working statuses (`in_progress`, `awaiting_customer`, `on_hold`), any working status `->` any other working status, and any working status `-> resolved`. Every other move fails `409`. Moving backwards (for example `in_progress -> open`) and skipping a step (for example `new -> in_progress` or `open -> resolved`) are both disallowed.
+- Sending the ticket's current status again is allowed and changes nothing, so a client can resend a whole ticket to change one field.
+- A `resolved` ticket leaves that status only through a resolution decision (FR27). An accepted resolution moves it to `closed`. A rejected one moves it back to `in_progress` and must include a note explaining what still fails. Every decision is stored with who made it and when.
+- Every status after `new` means an agent has claimed the ticket. Moving to `open` fails `409` unless the ticket has an `assigned_agent_id` (or the same request assigns one), and a ticket past `new` cannot be unassigned.
 - Disallowed: any transition *out of* `closed`. Once closed, status is terminal for everyone, including admins — if a ticket was closed by mistake, that's a data-correction problem, not a workflow one, and it's out of scope for v1 (see Non-goals). This keeps "closed" an honest audit signal.
 - Once `closed`, the ticket is 100% immutable — no field, including `assigned_agent_id`, can change again, for anyone, including admins. There is no admin override.
 - `priority`, `customer`, `hours`, and `assigned_agent_id` remain editable while a ticket is `open` or `in_progress`, by whoever is authorized to edit it (the assigned agent for their own fields, an admin for anything including reassignment).
@@ -75,7 +87,7 @@ Status: locked. The implementation follows this specification.
 4. Tokens expire after a fixed 60-minute TTL; there is no refresh-token flow in v1 (re-login on expiry).
 
 ### Tickets
-5. `POST /tickets` creates a ticket; request fails `422` with field-level errors if any field violates the shared validation rules (9-digit `ticket_id`, `customer` ≤30 chars, `priority` in low/medium/high, `status` in open/closed/in_progress, `hours` 0.5–40 in 0.5 steps).
+5. `POST /tickets` creates a ticket with `status=new`. The request fails `422` with field-level errors if any field violates the shared validation rules (9-digit `ticket_id`, `customer` ≤30 chars, `priority` in low/medium/high, `hours` 0.5–40 in 0.5 steps), or if `status` is sent with any value other than `new`.
 6. `POST /tickets` with a `ticket_id` that already exists fails `409`.
 7. `PATCH /tickets/{id}` by an agent whose id ≠ `assigned_agent_id` fails `403`.
 8. `PATCH /tickets/{id}` attempting a disallowed status transition (see lifecycle) fails `409`.
@@ -86,9 +98,12 @@ Status: locked. The implementation follows this specification.
 
 ### Import
 13. `POST /tickets/import` (admin-only) accepts a CSV, max size 5 MB — large enough for tens of thousands of rows, small enough to validate synchronously without a background job.
-14. Each row is validated with the same rules as ticket creation; a row whose `ticket_id` already exists in the DB, or duplicates a `ticket_id` earlier in the same file, is skipped as a conflict.
-15. The import response is a single JSON body, HTTP status `200`, reporting: total rows read, count inserted, count skipped, and a list of `{row_number, ticket_id, reason}` for every skipped row (`row_number` is the spreadsheet row, counting the header as row 1, and `reason` is plain English rather than a regex or type name) — never a bare pass/fail for the whole file, since partial success is the normal case.
+14. `POST /tickets/import` takes `mode=create` (the default) or `mode=update`, and any other value fails `422`. Each row's fields are validated with the same rules as ticket creation, and `status` is required. A row for a new `ticket_id` is inserted only if its status is `new`. In `create` mode, a row whose `ticket_id` already exists in the DB is skipped as a conflict. In `update` mode, it overwrites that ticket's `customer`, `priority`, `hours` and `status`, but only if the lifecycle allows the status move (so a closed ticket, or a resolved ticket that would need a resolution decision, is skipped). `assigned_agent_id` is not a CSV column and is never changed by an import. When a `ticket_id` appears in several rows, the first row that passes every rule is used and later rows are skipped with a reason naming that row.
+15. The import response is a single JSON body, HTTP status `200`, reporting: total rows read, count inserted, count updated, count skipped, and a list of `{row_number, ticket_id, reason}` for every skipped row (`row_number` is the spreadsheet row, counting the header as row 1, and `reason` is plain English rather than a regex or type name) — never a bare pass/fail for the whole file, since partial success is the normal case.
 16. An import file that fails to parse as CSV at all (bad structure, wrong headers) fails the whole request `422` before any rows are inserted.
+
+### Resolutions
+27. `POST /tickets/{id}/resolution` takes `decision` (`accepted` or `rejected`) and a `note`. The note is required, and must not be blank, when rejecting (`422` otherwise). The same users who may edit the ticket may record a decision (FR7). A decision on a ticket that is not `resolved` fails `409`. Success stores the decision with who made it and returns the full ticket, now `closed` (accepted) or `in_progress` (rejected).
 
 ### Summaries
 17. `GET /tickets/summary` (both roles — §1 confirms both see all tickets) returns counts grouped by `status`, by `priority`, and by `customer`, computed over every ticket the caller can see. Since both roles currently see all tickets, agent and admin summaries are identical in v1; add a `?scope=mine` param later if agent-scoped summaries become a real need.
@@ -128,9 +143,9 @@ Status: locked. The implementation follows this specification.
    *when* any agent or admin sends `PATCH /tickets/100` with `status=open` or `status=in_progress`,
    *then* the response is `409` and the ticket's status is still `closed`.
 
-3. **CSV import skips a duplicate `ticket_id` without touching the existing row (locked decision).**
+3. **CSV import in `create` mode skips a duplicate `ticket_id` without touching the existing row (locked decision).**
    *Given* ticket `123456789` already exists in the DB with `customer="Acme"`,
-   *when* an admin imports a CSV containing a row with `ticket_id=123456789, customer="Other Co"`,
+   *when* an admin imports a CSV in the default `create` mode containing a row with `ticket_id=123456789, customer="Other Co"`,
    *then* the response reports that row as skipped with reason `"duplicate ticket_id"`, no new row is inserted, and the existing ticket's `customer` is still `"Acme"`.
 
 4. **Ticket listing pagination defaults and caps (FR12, locked decision).**
@@ -163,6 +178,26 @@ Status: locked. The implementation follows this specification.
    *when* they redeem it, and then the same code is submitted again,
    *then* the first request returns `204` and the second returns `400`, leaving the password set by the first.
 
+10. **A ticket cannot skip a lifecycle step (FR8).**
+   *Given* ticket 100 has `status=new` and an assigned agent,
+   *when* that agent sends `PATCH /tickets/100` with `status=in_progress`,
+   *then* the response is `409` and the ticket's status is still `new`.
+
+11. **Only an assigned ticket can be opened (lifecycle).**
+   *Given* ticket 100 has `status=new` and no assigned agent,
+   *when* an admin sends `PATCH /tickets/100` with `status=open` and no `assigned_agent_id`,
+   *then* the response is `409` and the ticket is unchanged.
+
+12. **A rejected resolution needs a note and resumes work (FR27).**
+   *Given* ticket 100 has `status=resolved`,
+   *when* its agent sends `POST /tickets/100/resolution` with `decision=rejected` and no note,
+   *then* the response is `422`, *and when* they resend it with a note, the response is `200`, the ticket's status is `in_progress`, and the note is stored.
+
+13. **An `update`-mode import advances an existing ticket (FR14).**
+   *Given* ticket `123456789` exists with `status=open`,
+   *when* an admin imports a CSV in `update` mode with a row for `123456789` with `status=in_progress, customer="Other Co"`,
+   *then* the response reports 1 updated and 0 skipped, and the ticket's status is `in_progress` and its customer is `"Other Co"`.
+
 ## 6. Non-goals (explicit)
 
 - Frontend UI (API only).
@@ -170,8 +205,17 @@ Status: locked. The implementation follows this specification.
 - Rate limiting / brute-force lockout on login or on password reset requests (documented gap, not solved here). Repeated reset requests can flood a user's inbox, although each new code cancels the previous one.
 - Real-time notifications about tickets (websockets, push, email).
 - Multi-tenancy (single organization/dataset).
-- Ticket comments or full change-history/audit trail (only current state is stored; "what changed and when" is not tracked in v1).
+- Ticket comments or full change-history/audit trail. Only current state is stored, except for resolution decisions, which are kept as a history (FR27).
 - Soft delete: there is no delete endpoint for tickets or hard-delete for users at all in v1 — users are deactivated, never removed (FR19-21); tickets are permanent once created. Revisit only if a real need shows up.
 - Refresh tokens / "remember me" (re-login on token expiry, FR4).
 - Bulk CSV *export* (out of scope here — that's `csv_extractor`'s job; this project is the API/DB side).
 - File attachments on tickets, full-text search beyond the listed filters, i18n/l10n.
+
+## 7. Planned next (not yet specified)
+
+These are agreed directions, and each needs its own requirements before implementation.
+
+- **Time entries.** Agents log work on a ticket (hours, work date, optional note), and `hours` becomes the total of a ticket's entries.
+- **Auto-close.** A `resolved` ticket with no decision after a set window (48 hours suggested) closes automatically. This needs a scheduled job, which the service does not have yet.
+- **Customer access.** Customers record their own accept/reject decisions. This needs customer identities, a rule for which tickets each customer may see, and a separate authentication path.
+- **SLA timers.** Response and resolution timers that pause while a ticket is `awaiting_customer`.

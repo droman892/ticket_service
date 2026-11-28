@@ -6,8 +6,12 @@ services:
       POSTGRES_USER: ticket_service
       POSTGRES_PASSWORD: changeme
       POSTGRES_DB: ticket_service
+    # Bound to 127.0.0.1 so the database is reachable only from this
+    # machine. A bare "5432:5432" publishes on every network interface,
+    # which would expose it (and its dev password) to anyone on the same
+    # Wi-Fi.
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./scripts/init-test-db.sql:/docker-entrypoint-initdb.d/init-test-db.sql:ro

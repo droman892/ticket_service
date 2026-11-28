@@ -1,10 +1,10 @@
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Role, Ticket
+from ..models import Role, Ticket, TicketResolution, User
 from ..repositories import ticket_repository, user_repository
-from ..schemas.ticket import TicketCreate, TicketUpdate
-from .ticket_lifecycle import ensure_editable
+from ..schemas.ticket import ResolutionCreate, TicketCreate, TicketUpdate
+from .ticket_lifecycle import check_assignment, check_status_change, ensure_editable, status_after_decision
 
 
 class DuplicateTicketIdError(Exception):
@@ -56,8 +56,15 @@ async def update_ticket(session: AsyncSession, ticket: Ticket, data: TicketUpdat
 
     fields_set = data.model_fields_set
 
-    # Checked before any field is applied: a bad reassignment should leave
-    # every other field in the same PATCH untouched, not partially applied.
+    # Every rule is checked before any field is applied, so a rejected
+    # PATCH leaves every field untouched, not partially applied. The
+    # lifecycle rules judge the ticket as it will be after this update,
+    # e.g. assigning an agent and moving new -> open in one request is fine.
+    status_after = data.status if "status" in fields_set and data.status is not None else ticket.status
+    agent_after = data.assigned_agent_id if "assigned_agent_id" in fields_set else ticket.assigned_agent_id
+    check_status_change(ticket.status, status_after, has_agent=agent_after is not None)
+    check_assignment(status_after, has_agent=agent_after is not None)
+
     if "assigned_agent_id" in fields_set and data.assigned_agent_id is not None:
         await _validate_assigned_agent(session, data.assigned_agent_id)
 
@@ -76,6 +83,21 @@ async def update_ticket(session: AsyncSession, ticket: Ticket, data: TicketUpdat
         # model_fields_set is for).
         ticket.assigned_agent_id = data.assigned_agent_id
 
+    await session.commit()
+    await session.refresh(ticket)
+    return ticket
+
+
+async def record_resolution(session: AsyncSession, ticket: Ticket, data: ResolutionCreate, decided_by: User) -> Ticket:
+    """Accept closes the ticket. Reject reopens it as in_progress, and the
+    note says what still needs fixing. Both are stored, so the history of
+    attempts survives after the ticket finally closes."""
+    ticket.status = status_after_decision(ticket, data.decision)
+    session.add(
+        TicketResolution(ticket_id=ticket.id, decision=data.decision, note=data.note, decided_by_id=decided_by.id)
+    )
+    # One commit for both, so a ticket can never change status without
+    # its decision being recorded, or the other way round.
     await session.commit()
     await session.refresh(ticket)
     return ticket

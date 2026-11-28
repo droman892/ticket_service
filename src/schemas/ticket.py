@@ -2,9 +2,9 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-from ..models import Priority, Status
+from ..models import Priority, ResolutionDecision, Status
 
 SortField = Literal[
     "ticket_id", "customer", "priority", "status", "hours", "assigned_agent_id", "created_at", "updated_at"
@@ -18,13 +18,15 @@ def _validate_half_hour_step(value: Decimal | None) -> Decimal | None:
     return value
 
 
-class TicketCreate(BaseModel):
+class _TicketFields(BaseModel):
+    """Field rules shared by POST /tickets and every CSV import row, kept in
+    one place (requirements.md, maintainability NFR). status is declared by
+    each subclass, because the two allow different values."""
+
     ticket_id: str
     customer: str = Field(min_length=1, max_length=30)
     priority: Priority
-    status: Status = Status.OPEN
     hours: Decimal = Field(ge=Decimal("0.5"), le=Decimal("40"))
-    assigned_agent_id: int | None = None
 
     @field_validator("ticket_id")
     @classmethod
@@ -43,6 +45,48 @@ class TicketCreate(BaseModel):
         result = _validate_half_hour_step(v)
         assert result is not None
         return result
+
+
+class TicketCreate(_TicketFields):
+    # Optional so clients can leave it out, but every ticket starts as new
+    # (requirements.md, "Ticket lifecycle"). Anything else is rejected
+    # rather than silently replaced, so a client never gets a 201 for a
+    # status it didn't get.
+    status: Status = Status.NEW
+    assigned_agent_id: int | None = None
+
+    @field_validator("status")
+    @classmethod
+    def must_start_as_new(cls, v: Status) -> Status:
+        if v is not Status.NEW:
+            raise ValueError("a new ticket must start as new")
+        return v
+
+
+class TicketImportRow(_TicketFields):
+    # Required and unrestricted here: in update mode a row can change an
+    # existing ticket, so whether its status is allowed depends on the
+    # stored ticket and is checked by the lifecycle rules, not the schema.
+    status: Status
+
+
+class ResolutionCreate(BaseModel):
+    """Body of POST /tickets/{id}/resolution: the customer's verdict on a
+    resolved ticket, recorded by its agent or an admin."""
+
+    decision: ResolutionDecision
+    # validate_default makes the check below run even when note is omitted.
+    note: str | None = Field(default=None, max_length=2000, validate_default=True)
+
+    @field_validator("note")
+    @classmethod
+    def note_required_when_rejected(cls, v: str | None, info: ValidationInfo) -> str | None:
+        v = (v or "").strip() or None
+        # decision is absent from info.data if it failed its own validation,
+        # in which case that error is reported and this check is moot.
+        if info.data.get("decision") is ResolutionDecision.REJECTED and v is None:
+            raise ValueError("a note is required when rejecting a resolution")
+        return v
 
 
 class TicketUpdate(BaseModel):

@@ -5,7 +5,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models import Priority, Status, Ticket
+from src.models import Priority, ResolutionDecision, Role, Status, Ticket, TicketResolution, User
 
 VALID_TICKET = {
     "ticket_id": "123456789",
@@ -22,7 +22,22 @@ async def test_migrated_schema_has_expected_tables(db_session: AsyncSession) -> 
     )
     tables = {row[0] for row in result}
 
-    assert {"users", "tickets", "alembic_version"} <= tables
+    assert {"users", "tickets", "ticket_resolutions", "alembic_version"} <= tables
+
+
+async def test_a_rejection_without_a_note_is_refused_by_the_database(db_session: AsyncSession) -> None:
+    """The schema already demands a note, and the CHECK constraint makes
+    sure no other code path can skip it."""
+    user = User(username="admin1", email="admin1@example.com", password_hash="x", role=Role.ADMIN)
+    ticket = Ticket(**VALID_TICKET)
+    db_session.add_all([user, ticket])
+    await db_session.flush()
+    db_session.add(
+        TicketResolution(ticket_id=ticket.id, decision=ResolutionDecision.REJECTED, note="  ", decided_by_id=user.id)
+    )
+
+    with pytest.raises(IntegrityError):
+        await db_session.flush()
 
 
 async def test_ticket_round_trips_through_the_orm(db_session: AsyncSession) -> None:

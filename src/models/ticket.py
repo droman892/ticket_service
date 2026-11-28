@@ -16,8 +16,15 @@ class Priority(str, enum.Enum):
 
 
 class Status(str, enum.Enum):
+    """Declared in lifecycle order. The allowed moves between them live in
+    services/ticket_lifecycle.py, not here."""
+
+    NEW = "new"
     OPEN = "open"
     IN_PROGRESS = "in_progress"
+    AWAITING_CUSTOMER = "awaiting_customer"
+    ON_HOLD = "on_hold"
+    RESOLVED = "resolved"
     CLOSED = "closed"
 
 
@@ -38,7 +45,7 @@ class Ticket(Base):
     )
     status: Mapped[Status] = mapped_column(
         Enum(Status, name="status", values_callable=lambda e: [m.value for m in e]),
-        default=Status.OPEN,
+        default=Status.NEW,
     )
     hours: Mapped[Decimal] = mapped_column(Numeric(4, 1))
     assigned_agent_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

@@ -29,13 +29,14 @@ async def get_by_ticket_id(session: AsyncSession, ticket_id: str) -> Ticket | No
     return result.scalar_one_or_none()
 
 
-async def get_existing_ticket_ids(session: AsyncSession, ticket_ids: list[str]) -> set[str]:
-    """One query for however many ids a whole CSV import needs checked,
-    instead of one query per row — matters for the 10,000-row NFR."""
+async def get_many_by_ticket_id(session: AsyncSession, ticket_ids: list[str]) -> dict[str, Ticket]:
+    """One query for however many tickets a whole CSV import needs, instead
+    of one query per row, which matters for the 10,000-row NFR. Returns
+    full rows (not just ids) because update mode changes them in place."""
     if not ticket_ids:
-        return set()
-    result = await session.execute(select(Ticket.ticket_id).where(Ticket.ticket_id.in_(ticket_ids)))
-    return set(result.scalars().all())
+        return {}
+    result = await session.execute(select(Ticket).where(Ticket.ticket_id.in_(ticket_ids)))
+    return {ticket.ticket_id: ticket for ticket in result.scalars().all()}
 
 
 async def list_tickets(

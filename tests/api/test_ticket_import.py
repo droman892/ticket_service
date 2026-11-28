@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,13 +21,13 @@ async def test_admin_can_import_a_valid_csv(
 
     response = await client.post(
         "/tickets/import",
-        files=_csv_file("111111111,Acme,low,open,1.5", "222222222,Globex,high,closed,4.0"),
+        files=_csv_file("111111111,Acme,low,new,1.5", "222222222,Globex,high,new,4.0"),
         headers=auth_headers(admin),
     )
 
     assert response.status_code == 200
     body = response.json()
-    assert body == {"total": 2, "inserted": 2, "skipped": 0, "errors": []}
+    assert body == {"total": 2, "inserted": 2, "updated": 0, "skipped": 0, "errors": []}
 
 
 async def test_agent_cannot_import(
@@ -35,14 +36,14 @@ async def test_agent_cannot_import(
     agent = await make_user(username="agent1", role=Role.AGENT)
 
     response = await client.post(
-        "/tickets/import", files=_csv_file("111111111,Acme,low,open,1.5"), headers=auth_headers(agent)
+        "/tickets/import", files=_csv_file("111111111,Acme,low,new,1.5"), headers=auth_headers(agent)
     )
 
     assert response.status_code == 403
 
 
 async def test_unauthenticated_cannot_import(client: AsyncClient) -> None:
-    response = await client.post("/tickets/import", files=_csv_file("111111111,Acme,low,open,1.5"))
+    response = await client.post("/tickets/import", files=_csv_file("111111111,Acme,low,new,1.5"))
 
     assert response.status_code == 401
 
@@ -94,9 +95,9 @@ async def test_partial_success_reports_errors_and_only_inserts_valid_rows(
     response = await client.post(
         "/tickets/import",
         files=_csv_file(
-            "111111111,Acme,low,open,1.5",
-            "999999999,Acme,low,open,2.0",  # conflicts with the pre-existing ticket
-            "bad-id,Acme,low,open,1.0",  # invalid ticket_id
+            "111111111,Acme,low,new,1.5",
+            "999999999,Acme,low,new,2.0",  # conflicts with the pre-existing ticket
+            "bad-id,Acme,low,new,1.0",  # invalid ticket_id
         ),
         headers=auth_headers(admin),
     )
@@ -109,3 +110,179 @@ async def test_partial_success_reports_errors_and_only_inserts_valid_rows(
     reasons_by_row = {e["row_number"]: e["reason"] for e in body["errors"]}
     assert "already exists" in reasons_by_row[3]
     assert reasons_by_row[4] == "ticket_id: must be exactly 9 digits"
+
+
+# --- Lifecycle and modes ---
+
+
+async def _import(client: AsyncClient, headers: dict[str, str], *rows: str, mode: str | None = None) -> dict[str, Any]:
+    params = {"mode": mode} if mode else {}
+    response = await client.post("/tickets/import", files=_csv_file(*rows), params=params, headers=headers)
+    assert response.status_code == 200, response.json()
+    return dict(response.json())
+
+
+async def _existing_ticket(client: AsyncClient, headers: dict[str, str], agent: User, *statuses: str) -> dict[str, Any]:
+    """Ticket 999999999, assigned to agent and walked through statuses."""
+    response = await client.post(
+        "/tickets",
+        json={
+            "ticket_id": "999999999",
+            "customer": "Existing",
+            "priority": "low",
+            "hours": 1.0,
+            "assigned_agent_id": agent.id,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 201
+    ticket = dict(response.json())
+    for status in statuses:
+        response = await client.patch(f"/tickets/{ticket['id']}", json={"status": status}, headers=headers)
+        assert response.status_code == 200, response.json()
+        ticket = dict(response.json())
+    return ticket
+
+
+async def test_a_new_row_must_start_as_new(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+
+    body = await _import(client, auth_headers(admin), "111111111,Acme,low,closed,1.5", mode="update")
+
+    assert body["inserted"] == 0
+    assert body["errors"] == [
+        {"row_number": 2, "ticket_id": "111111111", "reason": "a new ticket must start as new, not closed"}
+    ]
+
+
+async def test_create_mode_never_touches_an_existing_ticket(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    """Acceptance criterion 3: the existing ticket keeps its values."""
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", role=Role.AGENT)
+    headers = auth_headers(admin)
+    existing = await _existing_ticket(client, headers, agent, "open")
+
+    body = await _import(client, headers, "999999999,Other Co,high,in_progress,2.0")
+
+    assert body["updated"] == 0
+    assert body["errors"][0]["reason"] == "duplicate ticket_id: already exists (use mode=update to change it)"
+    stored = (await client.get(f"/tickets/{existing['id']}", headers=headers)).json()
+    assert (stored["customer"], stored["status"]) == ("Existing", "open")
+
+
+async def test_update_mode_overwrites_fields_and_advances_status(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", role=Role.AGENT)
+    headers = auth_headers(admin)
+    existing = await _existing_ticket(client, headers, agent, "open")
+
+    body = await _import(client, headers, "999999999,Other Co,high,in_progress,2.0", mode="update")
+
+    assert (body["inserted"], body["updated"], body["skipped"]) == (0, 1, 0)
+    stored = (await client.get(f"/tickets/{existing['id']}", headers=headers)).json()
+    assert (stored["customer"], stored["priority"], stored["status"], stored["hours"]) == (
+        "Other Co",
+        "high",
+        "in_progress",
+        "2.0",
+    )
+    assert stored["assigned_agent_id"] == agent.id  # not a CSV column, so kept
+
+
+async def test_update_mode_skips_a_disallowed_move_with_the_reason(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", role=Role.AGENT)
+    headers = auth_headers(admin)
+    existing = await _existing_ticket(client, headers, agent)
+
+    body = await _import(client, headers, "999999999,Other Co,high,resolved,2.0", mode="update")
+
+    assert body["errors"] == [
+        {"row_number": 2, "ticket_id": "999999999", "reason": "Status cannot change from new to resolved"}
+    ]
+    stored = (await client.get(f"/tickets/{existing['id']}", headers=headers)).json()
+    assert stored["customer"] == "Existing"
+
+
+async def test_update_mode_cannot_close_a_resolved_ticket(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    """Closing needs an accept decision, which a CSV row cannot record."""
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", role=Role.AGENT)
+    headers = auth_headers(admin)
+    await _existing_ticket(client, headers, agent, "open", "in_progress", "resolved")
+
+    body = await _import(client, headers, "999999999,Existing,low,closed,1.0", mode="update")
+
+    assert "accepted or rejected" in body["errors"][0]["reason"]
+
+
+async def test_update_mode_skips_a_closed_ticket(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", role=Role.AGENT)
+    headers = auth_headers(admin)
+    existing = await _existing_ticket(client, headers, agent, "open", "in_progress", "resolved")
+    accept = await client.post(f"/tickets/{existing['id']}/resolution", json={"decision": "accepted"}, headers=headers)
+    assert accept.status_code == 200
+
+    body = await _import(client, headers, "999999999,Other Co,low,closed,1.0", mode="update")
+
+    assert body["errors"][0]["reason"] == "Ticket is closed and cannot be edited"
+
+
+async def test_a_repeated_ticket_id_uses_the_first_row_and_names_it(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+
+    body = await _import(
+        client,
+        auth_headers(admin),
+        "111111111,Acme,low,new,1.5",
+        "111111111,Acme,low,open,1.5",
+        "111111111,Acme,low,in_progress,1.5",
+    )
+
+    assert body["inserted"] == 1
+    assert [(e["row_number"], e["reason"]) for e in body["errors"]] == [
+        (3, "duplicate ticket_id: already used on row 2"),
+        (4, "duplicate ticket_id: already used on row 2"),
+    ]
+
+
+async def test_a_skipped_row_does_not_claim_its_ticket_id(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+
+    body = await _import(client, auth_headers(admin), "111111111,Acme,low,closed,1.5", "111111111,Acme,low,new,1.5")
+
+    assert body["inserted"] == 1
+    assert [e["row_number"] for e in body["errors"]] == [2]
+
+
+async def test_an_unknown_mode_fails_422(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+
+    response = await client.post(
+        "/tickets/import",
+        files=_csv_file("111111111,Acme,low,new,1.5"),
+        params={"mode": "merge"},
+        headers=auth_headers(admin),
+    )
+
+    assert response.status_code == 422
+    assert response.json()["errors"][0]["field"] == "mode"

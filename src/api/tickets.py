@@ -7,6 +7,7 @@ from ..db import get_session
 from ..models import Priority, Role, Status, Ticket, User
 from ..repositories import ticket_repository
 from ..schemas.ticket import (
+    ResolutionCreate,
     SortField,
     SortOrder,
     TicketCreate,
@@ -15,10 +16,16 @@ from ..schemas.ticket import (
     TicketSummary,
     TicketUpdate,
 )
-from ..schemas.ticket_import import ImportResult
+from ..schemas.ticket_import import ImportMode, ImportResult
 from ..services.ticket_import_service import MalformedCsvError, import_tickets_csv
-from ..services.ticket_lifecycle import TicketNotEditableError
-from ..services.ticket_service import DuplicateTicketIdError, InvalidAssignedAgentError, create_ticket, update_ticket
+from ..services.ticket_lifecycle import AgentRequiredError, LifecycleError
+from ..services.ticket_service import (
+    DuplicateTicketIdError,
+    InvalidAssignedAgentError,
+    create_ticket,
+    record_resolution,
+    update_ticket,
+)
 from ..schemas.errors import FieldConflict
 from .deps import get_current_user, require_role
 from .errors import CONFLICT_RESPONSE, ConflictError, validation_error
@@ -60,6 +67,7 @@ async def create(
 @router.post("/import", response_model=ImportResult)
 async def import_csv(
     file: UploadFile = File(...),
+    mode: ImportMode = Query(default="create"),
     current_user: User = Depends(require_role(Role.ADMIN)),
     session: AsyncSession = Depends(get_session),
 ) -> ImportResult:
@@ -71,7 +79,7 @@ async def import_csv(
         )
 
     try:
-        return await import_tickets_csv(session, content)
+        return await import_tickets_csv(session, content, mode)
     except MalformedCsvError as exc:
         raise validation_error("file", "file", str(exc))
 
@@ -140,25 +148,55 @@ async def update(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> Ticket:
-    ticket = await ticket_repository.get_by_id(session, ticket_id)
-    if ticket is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
-
-    if current_user.role is Role.AGENT:
-        if ticket.assigned_agent_id != current_user.id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
-        if "assigned_agent_id" in body.model_fields_set:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only an admin can reassign a ticket",
-            )
+    ticket = await _get_ticket_to_edit(session, ticket_id, current_user)
+    if current_user.role is Role.AGENT and "assigned_agent_id" in body.model_fields_set:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only an admin can reassign a ticket",
+        )
 
     try:
         return await update_ticket(session, ticket, body)
-    except TicketNotEditableError:
-        raise ConflictError(
-            "Ticket is closed and cannot be edited",
-            [FieldConflict(field="status", value=ticket.status.value, existing_id=ticket.id)],
-        )
+    except LifecycleError as exc:
+        raise _lifecycle_conflict(exc, ticket)
     except InvalidAssignedAgentError as exc:
         raise validation_error("body", "assigned_agent_id", str(exc))
+
+
+@router.post(
+    "/{ticket_id}/resolution", response_model=TicketResponse, responses=CONFLICT_RESPONSE
+)
+async def resolve(
+    ticket_id: int,
+    body: ResolutionCreate,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Ticket:
+    """Records the customer's accept/reject on a resolved ticket. Accept
+    closes it, reject (which needs a note) sends it back to in_progress."""
+    ticket = await _get_ticket_to_edit(session, ticket_id, current_user)
+    try:
+        return await record_resolution(session, ticket, body, current_user)
+    except LifecycleError as exc:
+        raise _lifecycle_conflict(exc, ticket)
+
+
+async def _get_ticket_to_edit(session: AsyncSession, ticket_id: int, current_user: User) -> Ticket:
+    """404 if it doesn't exist, 403 if an agent doesn't own it. Admins may
+    edit any ticket."""
+    ticket = await ticket_repository.get_by_id(session, ticket_id)
+    if ticket is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    if current_user.role is Role.AGENT and ticket.assigned_agent_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+    return ticket
+
+
+def _lifecycle_conflict(exc: LifecycleError, ticket: Ticket) -> ConflictError:
+    # The service raises before changing anything, so ticket still holds
+    # the stored values the request conflicted with.
+    if isinstance(exc, AgentRequiredError):
+        conflict = FieldConflict(field="assigned_agent_id", value="null", existing_id=ticket.id)
+    else:
+        conflict = FieldConflict(field="status", value=ticket.status.value, existing_id=ticket.id)
+    return ConflictError(str(exc), [conflict])

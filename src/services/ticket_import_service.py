@@ -4,10 +4,11 @@ import io
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Ticket
+from ..models import Status, Ticket
 from ..repositories import ticket_repository
-from ..schemas.ticket import TicketCreate
-from ..schemas.ticket_import import ImportResult, ImportRowError
+from ..schemas.ticket import TicketImportRow
+from ..schemas.ticket_import import ImportMode, ImportResult, ImportRowError
+from .ticket_lifecycle import LifecycleError, check_status_change, ensure_editable
 
 REQUIRED_COLUMNS = {"ticket_id", "customer", "priority", "status", "hours"}
 
@@ -24,7 +25,7 @@ def _summarize_validation_error(exc: ValidationError) -> str:
     return "; ".join(parts)
 
 
-async def import_tickets_csv(session: AsyncSession, content: bytes) -> ImportResult:
+async def import_tickets_csv(session: AsyncSession, content: bytes, mode: ImportMode = "create") -> ImportResult:
     try:
         text = content.decode("utf-8")
     except UnicodeDecodeError:
@@ -38,13 +39,13 @@ async def import_tickets_csv(session: AsyncSession, content: bytes) -> ImportRes
 
     rows = list(reader)
 
-    # Pass 1: validate every row against the same rules POST /tickets uses
-    # (TicketCreate), without touching the DB yet. status is always taken
-    # from the column — unlike POST /tickets, it must not default to
-    # "open" here, since the header check above guarantees the column
-    # exists and an empty/bad value should be reported, not silently
-    # replaced.
-    validated: dict[int, TicketCreate] = {}
+    # Pass 1: validate every row's fields against the same rules POST
+    # /tickets uses, without touching the DB yet. status is required here
+    # (unlike POST /tickets, it never defaults), since the header check
+    # above guarantees the column exists and an empty/bad value should be
+    # reported, not silently replaced. Whether a valid status is allowed
+    # depends on the stored ticket, so that is checked in pass 2.
+    validated: dict[int, TicketImportRow] = {}
     errors: list[ImportRowError] = []
     # row_number is the spreadsheet row, with the header as row 1, so it
     # matches what an admin sees when opening the file in Excel. It counts
@@ -53,7 +54,7 @@ async def import_tickets_csv(session: AsyncSession, content: bytes) -> ImportRes
     for row_number, row in enumerate(rows, start=2):
         raw_ticket_id = (row.get("ticket_id") or "").strip()
         try:
-            validated[row_number] = TicketCreate(
+            validated[row_number] = TicketImportRow(
                 ticket_id=row.get("ticket_id", ""),
                 customer=row.get("customer", ""),
                 priority=row.get("priority", ""),
@@ -65,41 +66,38 @@ async def import_tickets_csv(session: AsyncSession, content: bytes) -> ImportRes
                 ImportRowError(row_number=row_number, ticket_id=raw_ticket_id, reason=_summarize_validation_error(exc))
             )
 
-    # One bulk query for every ticket_id already in the DB, instead of one
+    # One bulk query for every ticket the file mentions, instead of one
     # query per row.
-    candidate_ids = [tc.ticket_id for tc in validated.values()]
-    existing_ids = await ticket_repository.get_existing_ticket_ids(session, candidate_ids)
+    existing = await ticket_repository.get_many_by_ticket_id(session, [row.ticket_id for row in validated.values()])
 
-    # Pass 2: apply the two conflict rules in file order, so the first
-    # occurrence of a ticket_id wins and later ones are reported as
-    # duplicates — matches requirements.md's "existing row is not
-    # overwritten" for DB conflicts, extended the same way to in-file ones.
-    seen_in_file: set[str] = set()
+    # Pass 2: apply the conflict and lifecycle rules in file order. The
+    # first row for a ticket_id is the one used, and later rows for it are
+    # skipped and name that row, so the admin can see which one won.
+    first_row_for: dict[str, int] = {}
     to_insert: list[Ticket] = []
+    updated = 0
     for row_number, data in validated.items():
-        if data.ticket_id in existing_ids:
-            errors.append(
-                ImportRowError(row_number=row_number, ticket_id=data.ticket_id, reason="duplicate ticket_id: already exists")
-            )
-        elif data.ticket_id in seen_in_file:
-            errors.append(
-                ImportRowError(
-                    row_number=row_number,
-                    ticket_id=data.ticket_id,
-                    reason="duplicate ticket_id: appears earlier in this file",
-                )
-            )
+        reason: str | None = None
+        if data.ticket_id in first_row_for:
+            reason = f"duplicate ticket_id: already used on row {first_row_for[data.ticket_id]}"
+        elif data.ticket_id not in existing:
+            if data.status is not Status.NEW:
+                reason = f"a new ticket must start as new, not {data.status.value}"
+            else:
+                to_insert.append(_new_ticket(data))
+        elif mode == "create":
+            reason = "duplicate ticket_id: already exists (use mode=update to change it)"
         else:
-            seen_in_file.add(data.ticket_id)
-            to_insert.append(
-                Ticket(
-                    ticket_id=data.ticket_id,
-                    customer=data.customer,
-                    priority=data.priority,
-                    status=data.status,
-                    hours=data.hours,
-                )
-            )
+            reason = _apply_update(existing[data.ticket_id], data)
+            if reason is None:
+                updated += 1
+
+        if reason is None:
+            first_row_for[data.ticket_id] = row_number
+        else:
+            # A skipped row doesn't claim its ticket_id, so a later valid
+            # row for the same ticket can still be used.
+            errors.append(ImportRowError(row_number=row_number, ticket_id=data.ticket_id, reason=reason))
 
     # One transaction for the whole batch: if something unexpected fails
     # here (a DB error, not a row-validation failure — those were already
@@ -109,4 +107,32 @@ async def import_tickets_csv(session: AsyncSession, content: bytes) -> ImportRes
     await session.commit()
 
     errors.sort(key=lambda e: e.row_number)
-    return ImportResult(total=len(rows), inserted=len(to_insert), skipped=len(errors), errors=errors)
+    return ImportResult(
+        total=len(rows), inserted=len(to_insert), updated=updated, skipped=len(errors), errors=errors
+    )
+
+
+def _new_ticket(data: TicketImportRow) -> Ticket:
+    return Ticket(
+        ticket_id=data.ticket_id,
+        customer=data.customer,
+        priority=data.priority,
+        status=data.status,
+        hours=data.hours,
+    )
+
+
+def _apply_update(ticket: Ticket, data: TicketImportRow) -> str | None:
+    """Overwrites the stored ticket with the row, if the lifecycle allows
+    it. Returns the reason the row was skipped, or None if it was applied.
+    assigned_agent_id isn't a CSV column, so the stored one is kept."""
+    try:
+        ensure_editable(ticket)
+        check_status_change(ticket.status, data.status, has_agent=ticket.assigned_agent_id is not None)
+    except LifecycleError as exc:
+        return str(exc)
+    ticket.customer = data.customer
+    ticket.priority = data.priority
+    ticket.status = data.status
+    ticket.hours = data.hours
+    return None
