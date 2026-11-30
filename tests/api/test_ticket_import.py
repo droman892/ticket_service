@@ -1,9 +1,10 @@
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.main import app
 from src.models import Role, User
 
 HEADER = "ticket_id,customer,priority,status,hours\n"
@@ -75,6 +76,75 @@ async def test_oversized_file_fails_413(
     )
 
     assert response.status_code == 413
+
+
+async def test_an_oversized_request_body_is_refused_before_it_is_read(client: AsyncClient) -> None:
+    # No token at all: the size cap runs before authentication and before
+    # the multipart parser, so the server never receives the body.
+    response = await client.post(
+        "/tickets/import",
+        content=b"x" * (6 * 1024 * 1024),
+        headers={"Content-Type": "multipart/form-data; boundary=x"},
+    )
+
+    assert response.status_code == 413
+    assert response.json() == {"detail": "File exceeds the 5 MB limit"}
+
+
+async def test_the_size_cap_still_applies_when_the_app_is_served_under_a_path_prefix() -> None:
+    # Behind `uvicorn --root-path /api` the ASGI path carries the prefix.
+    # An exact match on "/tickets/import" would silently disable the cap.
+    transport = ASGITransport(app=app, root_path="/api")
+    async with AsyncClient(transport=transport, base_url="http://test") as prefixed:
+        response = await prefixed.post(
+            "/api/tickets/import",
+            content=b"x" * (6 * 1024 * 1024),
+            headers={"Content-Type": "multipart/form-data; boundary=x"},
+        )
+
+    assert response.status_code == 413
+    assert response.json() == {"detail": "File exceeds the 5 MB limit"}
+
+
+async def test_an_oversized_body_without_a_declared_length_is_cut_off(client: AsyncClient) -> None:
+    async def chunks() -> AsyncIterator[bytes]:
+        # Well-formed multipart framing, so the parser keeps reading the
+        # file part instead of rejecting the body as malformed early.
+        yield b'--x\r\nContent-Disposition: form-data; name="file"; filename="big.csv"\r\nContent-Type: text/csv\r\n\r\n'
+        for _ in range(7):
+            yield b"1" * (1024 * 1024)
+
+    # A streamed body has no Content-Length, so only counting the bytes as
+    # they arrive can enforce the cap.
+    response = await client.post(
+        "/tickets/import", content=chunks(), headers={"Content-Type": "multipart/form-data; boundary=x"}
+    )
+
+    assert response.status_code == 413
+    assert response.json() == {"detail": "File exceeds the 5 MB limit"}
+
+
+async def test_a_header_with_a_repeated_column_is_rejected(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    # The set of names matches the required columns, but "hours" appears
+    # twice, so every row would silently use only the last hours value.
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    content = b"ticket_id,customer,priority,status,hours,hours\n111111111,Acme,low,new,1.5,2.0\n"
+
+    response = await client.post(
+        "/tickets/import", files={"file": ("dup.csv", content, "text/csv")}, headers=auth_headers(admin)
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "Request validation failed",
+        "errors": [{
+            "field": "file",
+            "location": "file",
+            "message": "CSV header must be exactly: customer, hours, priority, status, ticket_id",
+        }],
+    }
 
 
 async def test_partial_success_reports_errors_and_only_inserts_valid_rows(

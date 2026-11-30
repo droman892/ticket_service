@@ -200,6 +200,8 @@ Full detail will live in `docs/security.md` once there's an API surface to revie
 
 Password reset follows ADR 0002. The reset request endpoint answers identically whether or not an account exists and sends its email in the background, so neither the response nor its timing reveals which addresses are registered. Reset codes are random, single-use, expire after 30 minutes, and are stored only as SHA-256 hashes. Each access token carries the user's `token_version`, which every password change increments, so a change revokes all earlier tokens instead of leaving them valid until expiry. Mailpit's ports are bound to `127.0.0.1` because its inbox holds live reset codes.
 
+The CSV import's 5 MB cap is enforced in front of the route by `src/api/upload_limit.py`, so an oversized upload is refused before the server reads it, even before authentication. A size check inside the route alone would run only after the multipart parser had already received and spooled the whole body. Every request body and URL is also checked for NUL characters in one place, which PostgreSQL text cannot store, so a new field or query parameter cannot bypass the check.
+
 Dependencies are checked against the PyPI and OSV advisory databases with `pip-audit`, both in CI on a fresh install and in the pre-push hook on the local `.venv`. Any finding fails the check. An advisory can be accepted only by adding it to `ACCEPTED_ADVISORIES` in `scripts/repo_checks.py` with the reason and a date to revisit, so every exception is visible in review. Secrets are blocked before a commit is created, again before a push, and in CI, where gitleaks also scans the whole history. CI actions are pinned to commit SHAs, and the workflow token is read-only.
 
 ## Limitations

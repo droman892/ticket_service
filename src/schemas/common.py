@@ -8,7 +8,7 @@ then fails deeper down as a 500, instead of a 422 that names the field.
 from typing import Annotated, Any
 
 from fastapi import Path
-from pydantic import AfterValidator, BeforeValidator, Field
+from pydantic import AfterValidator, BaseModel, Field, StringConstraints, field_validator
 
 from ..core.security import BCRYPT_MAX_BYTES
 
@@ -20,32 +20,58 @@ DbId = Annotated[int, Field(ge=1, le=INT4_MAX)]
 DbIdPath = Annotated[int, Path(ge=1, le=INT4_MAX)]
 
 
+NUL_MESSAGE = "must not contain a NUL character"
+
+
 def reject_nul(value: str) -> str:
     """PostgreSQL text can't store or even compare a NUL character, so a
     query that receives one fails outright. JSON and URLs can both carry it
     ("\\u0000", "%00"), so every string that reaches the database is checked."""
     if "\x00" in value:
-        raise ValueError("must not contain a NUL character")
+        raise ValueError(NUL_MESSAGE)
     return value
 
 
-def _strip(value: Any) -> Any:
-    # Before validation, so max_length counts the text that is stored.
-    return value.strip() if isinstance(value, str) else value
-
-
-def _require_content(value: str) -> str:
-    if not value:
-        raise ValueError("must not be blank")
+def _reject_nul_anywhere(value: Any) -> Any:
+    if isinstance(value, str):
+        reject_nul(value)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            _reject_nul_anywhere(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _reject_nul_anywhere(key)
+            _reject_nul_anywhere(item)
     return value
 
+
+class RequestModel(BaseModel):
+    """Base class for every request body. Rejects NUL in every string field,
+    including fields typed as plain `str`, so a new field cannot forget the
+    check. Query and path values get the same check from
+    src/api/deps.py:reject_nul_in_url, which runs on every route."""
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _no_nul_characters(cls, value: Any) -> Any:
+        return _reject_nul_anywhere(value)
+
+
+# Both text types below are plain string constraints, with no wrapping
+# validator, so a max_length added where they are used (on the field, or
+# inside a `| None`) still reports "String should have at most N
+# characters". A wrapping validator would turn it into Pydantic's generic
+# "N items after validation" message. NUL is rejected for every string by
+# RequestModel (bodies) and reject_nul_in_url (query and path), which is
+# why these types do not check it themselves.
 
 # Any free text bound for a text column.
-DbText = Annotated[str, AfterValidator(reject_nul)]
+DbText = str
 
-# Text that must say something: surrounding spaces are removed, and
-# whitespace alone is rejected, so "   " can't pass as a customer name.
-RequiredText = Annotated[str, BeforeValidator(_strip), AfterValidator(reject_nul), AfterValidator(_require_content)]
+# Text that must say something: surrounding spaces are removed before the
+# length is checked, so "   " can't pass as a customer name and max_length
+# counts the text that is stored.
+RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 def _within_bcrypt_limit(value: str) -> str:

@@ -2,6 +2,7 @@ import csv
 import io
 
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Status, Ticket
@@ -15,6 +16,25 @@ REQUIRED_COLUMNS = {"ticket_id", "customer", "priority", "status", "hours"}
 
 class MalformedCsvError(Exception):
     pass
+
+
+class ImportConflictError(Exception):
+    """Other requests kept creating tickets from this file while it was being
+    imported, on every attempt. Nothing was written, and retrying is safe."""
+
+
+# Each retry re-reads which tickets exist, so a ticket created by a
+# concurrent request is then reported as a per-row duplicate. A second
+# clash on the retry means yet another concurrent insert, so a few
+# attempts settle any realistic overlap.
+_IMPORT_ATTEMPTS = 3
+_TICKET_ID_CONSTRAINT = "ix_tickets_ticket_id"
+
+
+def _is_ticket_id_clash(exc: IntegrityError) -> bool:
+    # Same driver detail as user_service._conflicting_field: asyncpg's
+    # UniqueViolationError names the constraint.
+    return getattr(exc.orig.__cause__, "constraint_name", None) == _TICKET_ID_CONSTRAINT if exc.orig else False
 
 
 def _summarize_validation_error(exc: ValidationError) -> str:
@@ -39,7 +59,14 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
         raise MalformedCsvError("File contains a NUL byte")
 
     reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames is None or set(reader.fieldnames) != REQUIRED_COLUMNS:
+    # The length check catches a repeated column, which a set comparison
+    # alone hides. DictReader keeps only the last value for a repeated name,
+    # so the row would silently use it and miscount its columns.
+    if (
+        reader.fieldnames is None
+        or len(reader.fieldnames) != len(REQUIRED_COLUMNS)
+        or set(reader.fieldnames) != REQUIRED_COLUMNS
+    ):
         raise MalformedCsvError(
             f"CSV header must be exactly: {', '.join(sorted(REQUIRED_COLUMNS))}"
         )
@@ -77,6 +104,39 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
                 ImportRowError(row_number=row_number, ticket_id=raw_ticket_id, reason=_summarize_validation_error(exc))
             )
 
+    for attempt in range(1, _IMPORT_ATTEMPTS + 1):
+        to_insert, updated, row_errors = await _apply_rows(session, validated, mode)
+        # One transaction for the whole batch: if something unexpected fails
+        # here (a DB error, not a row-validation failure — those were already
+        # filtered out above), everything rolls back together rather than
+        # leaving a partial import (NFR: reliability/error handling).
+        session.add_all(to_insert)
+        try:
+            await session.commit()
+            break
+        except IntegrityError as exc:
+            # The existence check in _apply_rows is a read, so a ticket_id
+            # created by another request after it reaches the unique
+            # constraint here. That constraint is the real guard; this
+            # retry turns the clash into a per-row result instead of a 500.
+            await session.rollback()
+            if not _is_ticket_id_clash(exc):
+                raise
+            if attempt == _IMPORT_ATTEMPTS:
+                raise ImportConflictError() from exc
+
+    errors = sorted(errors + row_errors, key=lambda e: e.row_number)
+    return ImportResult(
+        total=len(rows), inserted=len(to_insert), updated=updated, skipped=len(errors), errors=errors
+    )
+
+
+async def _apply_rows(
+    session: AsyncSession, validated: dict[int, TicketImportRow], mode: ImportMode
+) -> tuple[list[Ticket], int, list[ImportRowError]]:
+    """Pass 2: the conflict and lifecycle rules, in file order, against the
+    tickets that exist now. Returns the tickets to insert, the number
+    updated, and the rows skipped. Nothing is committed here."""
     # One bulk query for every ticket the file mentions, instead of one
     # query per row.
     # Locked in update mode, which changes these rows, so a concurrent
@@ -85,11 +145,11 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
         session, [row.ticket_id for row in validated.values()], for_update=mode == "update"
     )
 
-    # Pass 2: apply the conflict and lifecycle rules in file order. The
-    # first row for a ticket_id is the one used, and later rows for it are
-    # skipped and name that row, so the admin can see which one won.
+    # The first row for a ticket_id is the one used, and later rows for it
+    # are skipped and name that row, so the admin can see which one won.
     first_row_for: dict[str, int] = {}
     to_insert: list[Ticket] = []
+    errors: list[ImportRowError] = []
     updated = 0
     for row_number, data in validated.items():
         reason: str | None = None
@@ -114,17 +174,7 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
             # row for the same ticket can still be used.
             errors.append(ImportRowError(row_number=row_number, ticket_id=data.ticket_id, reason=reason))
 
-    # One transaction for the whole batch: if something unexpected fails
-    # here (a DB error, not a row-validation failure — those were already
-    # filtered out above), everything rolls back together rather than
-    # leaving a partial import (NFR: reliability/error handling).
-    session.add_all(to_insert)
-    await session.commit()
-
-    errors.sort(key=lambda e: e.row_number)
-    return ImportResult(
-        total=len(rows), inserted=len(to_insert), updated=updated, skipped=len(errors), errors=errors
-    )
+    return to_insert, updated, errors
 
 
 def _column_count_error(row: dict[str | None, object], expected: int) -> str | None:

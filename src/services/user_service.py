@@ -71,13 +71,25 @@ async def create_user(session: AsyncSession, data: UserCreate) -> User:
 
 
 async def _ensure_an_admin_remains(session: AsyncSession, user: User, data: UserUpdate) -> None:
+    if data.is_active is not False and data.role in (None, Role.ADMIN):
+        # A promotion, reactivation or no-op can only add admins, whatever
+        # the target's current state, so it needs no admin locks.
+        return
+    # Lock order matters: every role or activation change takes the admin
+    # locks first (always in id order), then the target row, so two such
+    # updates can never each hold a lock the other is waiting for.
+    admin_ids = await user_repository.lock_active_admin_ids(session)
+    # The router loaded `user` before any lock, so its role and is_active
+    # may be stale. If a concurrent request made this user an admin after
+    # that read, a stale "agent" would skip the check below and could
+    # deactivate the last admin. Re-reading under a row lock decides on the
+    # committed state, which cannot change until this transaction ends.
+    await session.refresh(user, with_for_update=True)
+
     removes_admin = user.role is Role.ADMIN and user.is_active and (
         (data.role is not None and data.role is not Role.ADMIN) or data.is_active is False
     )
-    if not removes_admin:
-        return
-    other_admins = [admin_id for admin_id in await user_repository.lock_active_admin_ids(session) if admin_id != user.id]
-    if not other_admins:
+    if removes_admin and not [admin_id for admin_id in admin_ids if admin_id != user.id]:
         raise LastAdminError()
 
 

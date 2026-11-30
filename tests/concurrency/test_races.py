@@ -9,6 +9,7 @@ on timing luck.
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import pytest
 from httpx import AsyncClient
@@ -20,9 +21,11 @@ from src.api import users as users_api
 from src.config import get_settings
 from src.core.security import create_access_token, verify_password
 from src.models import Role, Status, Ticket, TicketResolution, User
-from src.repositories import password_reset_token_repository
+from src.repositories import password_reset_token_repository, ticket_repository
+from src.schemas.user import UserUpdate
 from src.services import password_reset_service
 from src.services.password_reset_service import issue_reset_code
+from src.services.user_service import LastAdminError, update_user
 
 from .conftest import overlap
 
@@ -195,3 +198,83 @@ async def test_two_creates_with_the_same_ticket_id_at_once_give_one_201_and_one_
     )
 
     assert sorted([first.status_code, second.status_code]) == [201, 409]
+
+
+async def test_a_stale_read_of_the_target_cannot_deactivate_the_last_admin(
+    session_factory: async_sessionmaker[AsyncSession],
+    make_committed_user: Callable[..., Awaitable[User]],
+) -> None:
+    # The PATCH /users/{id} handler loads its target before taking any
+    # lock. Here that read happens while B is still an agent, then another
+    # transaction makes B the only active admin. Deciding on the stale read
+    # would treat the change as "deactivate an agent" and leave no admin.
+    admin_a = await make_committed_user(username="admin_a", role=Role.ADMIN)
+    agent_b = await make_committed_user(username="agent_b")
+
+    async with session_factory() as request_session:
+        stale_b = await request_session.get(User, agent_b.id)
+        assert stale_b is not None and stale_b.role is Role.AGENT
+
+        async with session_factory() as other:
+            b = await other.get(User, agent_b.id)
+            a = await other.get(User, admin_a.id)
+            assert a is not None and b is not None
+            b.role = Role.ADMIN
+            a.is_active = False
+            await other.commit()
+
+        with pytest.raises(LastAdminError):
+            await update_user(request_session, stale_b, UserUpdate(is_active=False))
+
+    async with session_factory() as check:
+        active_admins = await check.scalar(
+            select(func.count()).select_from(User).where(User.role == Role.ADMIN, User.is_active.is_(True))
+        )
+    assert active_admins == 1
+
+
+async def test_a_ticket_created_during_an_import_is_reported_as_a_duplicate_row_not_a_500(
+    live_client: AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    make_committed_user: Callable[..., Awaitable[User]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The import checks which ticket_ids exist, then inserts the new ones.
+    # A ticket committed by another request in between used to reach the
+    # unique constraint at commit as an unhandled IntegrityError.
+    admin = await make_committed_user(username="admin1", role=Role.ADMIN)
+    real_lookup = ticket_repository.get_many_by_ticket_id
+    calls = 0
+
+    async def lookup_then_concurrent_insert(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        found = await real_lookup(*args, **kwargs)
+        if calls == 1:
+            async with session_factory() as other:
+                other.add(Ticket(ticket_id="222222222", customer="Other", priority="low", status=Status.NEW, hours=1))
+                await other.commit()
+        return found
+
+    monkeypatch.setattr(ticket_repository, "get_many_by_ticket_id", lookup_then_concurrent_insert)
+    content = b"ticket_id,customer,priority,status,hours\n111111111,Acme,low,new,1.5\n222222222,Acme,low,new,2.0\n"
+
+    response = await live_client.post(
+        "/tickets/import", files={"file": ("t.csv", content, "text/csv")}, headers=_headers(admin)
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "total": 2,
+        "inserted": 1,
+        "updated": 0,
+        "skipped": 1,
+        "errors": [{
+            "row_number": 3,
+            "ticket_id": "222222222",
+            "reason": "duplicate ticket_id: already exists (use mode=update to change it)",
+        }],
+    }
+    async with session_factory() as check:
+        customers = (await check.scalars(select(Ticket.customer).order_by(Ticket.ticket_id))).all()
+    assert customers == ["Acme", "Other"]

@@ -4,7 +4,7 @@ from typing import Annotated
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from ..models import Role
-from .common import Password, RequiredText, reject_nul
+from .common import Password, RequestModel, RequiredText, reject_nul
 
 
 def _normalize_email(value: str) -> str:
@@ -20,14 +20,14 @@ def _normalize_email(value: str) -> str:
 # max_length=254 is the longest address SMTP can carry (RFC 5321).
 Email = Annotated[str, Field(max_length=254), AfterValidator(_normalize_email)]
 
-class UserCreate(BaseModel):
+class UserCreate(RequestModel):
     username: RequiredText = Field(max_length=50)
     email: Email
     password: Password
     role: Role
 
 
-class UserUpdate(BaseModel):
+class UserUpdate(RequestModel):
     email: Email | None = None
     role: Role | None = None
     is_active: bool | None = None

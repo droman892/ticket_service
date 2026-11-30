@@ -219,6 +219,57 @@ async def test_non_finite_hours_filter_is_rejected(
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize("value", ["1e1000000", "1e-100000", "40.5", "0.4", "1." + "0" * 2000 + "1"])
+async def test_an_hours_filter_outside_the_valid_range_is_rejected_not_a_server_error(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+    value: str,
+) -> None:
+    # 1e1000000 is finite, so Pydantic accepts it as a Decimal, but asyncpg
+    # cannot encode its exponent as a PostgreSQL numeric.
+    agent = await make_user(username="agent1")
+
+    response = await client.get(f"/tickets?hours={value}", headers=auth_headers(agent))
+
+    assert response.status_code == 422
+    assert response.json()["errors"][0]["field"] == "hours"
+    assert response.json()["errors"][0]["location"] == "query"
+
+
+# --- Text length ----------------------------------------------------------
+
+
+async def test_a_too_long_customer_gets_the_same_error_on_update_as_on_create(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    created = await client.post(
+        "/tickets",
+        json={"ticket_id": "123456789", "customer": "Acme", "priority": "low", "hours": "1.0"},
+        headers=auth_headers(admin),
+    )
+    expected = {
+        "detail": "Request validation failed",
+        "errors": [{"field": "customer", "location": "body", "message": "String should have at most 30 characters"}],
+    }
+
+    on_create = await client.post(
+        "/tickets",
+        json={"ticket_id": "987654321", "customer": "a" * 31, "priority": "low", "hours": "1.0"},
+        headers=auth_headers(admin),
+    )
+    on_update = await client.patch(
+        f"/tickets/{created.json()['id']}", json={"customer": "a" * 31}, headers=auth_headers(admin)
+    )
+
+    assert on_create.status_code == on_update.status_code == 422
+    assert on_create.json() == expected
+    assert on_update.json() == expected
+
+
 # --- Whitespace-only text -----------------------------------------------
 
 
@@ -265,10 +316,57 @@ async def test_a_nul_character_in_a_ticket_field_is_rejected(
     }
 
 
-async def test_a_nul_character_in_a_login_username_fails_like_a_wrong_login(client: AsyncClient) -> None:
+async def test_a_nul_character_in_a_login_username_is_rejected_before_any_lookup(client: AsyncClient) -> None:
+    # A 422, not a 401: no username can contain NUL, so rejecting it reveals
+    # nothing about which accounts exist.
     response = await client.post("/auth/login", json={"username": "ad\u0000min", "password": "password123"})
 
-    assert response.status_code in (401, 422)
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "Request validation failed",
+        "errors": [{"field": "username", "location": "body", "message": "must not contain a NUL character"}],
+    }
+
+
+async def test_a_nul_character_in_a_plain_text_body_field_is_rejected(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    # current_password is a plain str with no field-level NUL check. The
+    # shared request base class must still catch it, so a field added later
+    # without the check cannot reach bcrypt or the database.
+    agent = await make_user(username="agent1")
+
+    response = await client.post(
+        "/auth/change-password",
+        json={"current_password": "pass\u0000word", "new_password": "a-new-password"},
+        headers=auth_headers(agent),
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "Request validation failed",
+        "errors": [{"field": "current_password", "location": "body", "message": "must not contain a NUL character"}],
+    }
+
+
+async def test_a_nul_character_in_any_query_parameter_is_rejected(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    # GET /users declares no query parameters at all. The app-wide check
+    # still refuses the value, so a parameter added later is covered too.
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+
+    response = await client.get("/users?search=a%00b", headers=auth_headers(admin))
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "Request validation failed",
+        "errors": [{"field": "search", "location": "query", "message": "must not contain a NUL character"}],
+    }
 
 
 async def test_a_nul_character_in_a_reset_email_is_rejected(client: AsyncClient) -> None:

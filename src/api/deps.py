@@ -1,7 +1,7 @@
 from collections.abc import Awaitable, Callable
 from functools import partial
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,7 +12,8 @@ from ..core.security import decode_access_token
 from ..db import get_session
 from ..models import Role, User
 from ..repositories import user_repository
-from ..schemas.common import INT4_MAX
+from ..schemas.common import INT4_MAX, NUL_MESSAGE
+from .errors import validation_error
 
 # auto_error=False is required here: FastAPI's HTTPBearer, with its default
 # auto_error=True, raises 403 (not 401) when the Authorization header is
@@ -71,3 +72,17 @@ def require_role(*roles: Role) -> Callable[[User], Awaitable[User]]:
 
 def get_email_sender(settings: Settings = Depends(get_settings)) -> EmailSender:
     return partial(send_email, settings)
+
+async def reject_nul_in_url(request: Request) -> None:
+    """App-wide dependency (src/main.py): no query or path value may hold a
+    NUL character. A URL can carry one as %00, and PostgreSQL text cannot
+    store or compare it, so it would reach the database as a 500. Checking
+    the raw request here covers every parameter, including ones added later
+    with a plain `str` type. Request bodies get the same check from
+    RequestModel."""
+    for name, value in request.query_params.multi_items():
+        if "\x00" in name or "\x00" in value:
+            raise validation_error("query", name.replace("\x00", ""), NUL_MESSAGE)
+    for name, value in request.path_params.items():
+        if isinstance(value, str) and "\x00" in value:
+            raise validation_error("path", name, NUL_MESSAGE)

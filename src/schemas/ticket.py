@@ -1,8 +1,10 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from fractions import Fraction
+from typing import Annotated, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -12,7 +14,34 @@ from pydantic import (
 )
 
 from ..models import Priority, ResolutionDecision, Status
-from .common import DbId, DbText, RequiredText
+from .common import DbId, DbText, RequestModel, RequiredText
+
+MIN_HOURS = Decimal("0.5")
+MAX_HOURS = Decimal(40)
+
+
+def _half_hour_step(value: Decimal) -> Decimal:
+    # Fraction, not Decimal arithmetic: Decimal rounds to 28 significant
+    # digits, so 1.000...0001 (thousands of digits) doubles to exactly 2 and
+    # passes, then is silently stored as 1.0. Fraction is exact. The range
+    # check runs first, so a huge exponent never gets this far.
+    if (Fraction(value) * 2).denominator != 1:
+        raise ValueError("hours must be in increments of 0.5")
+    return value
+
+
+# Shared by the create/update bodies, the CSV rows and the GET /tickets
+# hours filter. Bounding the filter matters as much as the bodies: a finite
+# Decimal such as 1e1000000 passes Pydantic but cannot be encoded as a
+# PostgreSQL numeric, so an unbounded filter fails in the driver as a 500.
+Hours = Annotated[Decimal, Field(ge=MIN_HOURS, le=MAX_HOURS), AfterValidator(_half_hour_step)]
+
+# max_length sits inside the type, not on the field, so that it still
+# applies to the string when the field is `Customer | None`. On the
+# optional field it would apply to the union instead, and Pydantic would
+# then report "items" rather than "characters", differently from create.
+Customer = Annotated[RequiredText, Field(max_length=30)]
+ResolutionNote = Annotated[DbText, Field(max_length=2000)]
 
 SortField = Literal[
     "ticket_id", "customer", "priority", "status", "hours", "assigned_agent_id", "created_at", "updated_at"
@@ -20,21 +49,15 @@ SortField = Literal[
 SortOrder = Literal["asc", "desc"]
 
 
-def _validate_half_hour_step(value: Decimal | None) -> Decimal | None:
-    if value is not None and (value * 2) % 1 != 0:
-        raise ValueError("hours must be in increments of 0.5")
-    return value
-
-
-class _TicketFields(BaseModel):
+class _TicketFields(RequestModel):
     """Field rules shared by POST /tickets and every CSV import row, kept in
     one place (requirements.md, maintainability NFR). status is declared by
     each subclass, because the two allow different values."""
 
     ticket_id: str
-    customer: RequiredText = Field(max_length=30)
+    customer: Customer
     priority: Priority
-    hours: Decimal = Field(ge=Decimal("0.5"), le=Decimal(40))
+    hours: Hours
 
     @field_validator("ticket_id")
     @classmethod
@@ -46,13 +69,6 @@ class _TicketFields(BaseModel):
         if not (len(v) == 9 and v.isascii() and v.isdigit()):
             raise ValueError("must be exactly 9 digits")
         return v
-
-    @field_validator("hours")
-    @classmethod
-    def hours_step(cls, v: Decimal) -> Decimal:
-        result = _validate_half_hour_step(v)
-        assert result is not None
-        return result
 
 
 class TicketCreate(_TicketFields):
@@ -78,13 +94,13 @@ class TicketImportRow(_TicketFields):
     status: Status
 
 
-class ResolutionCreate(BaseModel):
+class ResolutionCreate(RequestModel):
     """Body of POST /tickets/{id}/resolution: the customer's verdict on a
     resolved ticket, recorded by its agent or an admin."""
 
     decision: ResolutionDecision
     # validate_default makes the check below run even when note is omitted.
-    note: DbText | None = Field(default=None, max_length=2000, validate_default=True)
+    note: ResolutionNote | None = Field(default=None, validate_default=True)
 
     @field_validator("note")
     @classmethod
@@ -97,7 +113,7 @@ class ResolutionCreate(BaseModel):
         return v
 
 
-class TicketUpdate(BaseModel):
+class TicketUpdate(RequestModel):
     """All fields optional (PATCH semantics). ticket_id is deliberately
     absent — it's the immutable external business identifier.
 
@@ -105,16 +121,11 @@ class TicketUpdate(BaseModel):
     to distinguish "omitted" from "explicitly set to null" (unassign) —
     a plain `is not None` check can't tell those apart."""
 
-    customer: RequiredText | None = Field(default=None, max_length=30)
+    customer: Customer | None = None
     priority: Priority | None = None
     status: Status | None = None
-    hours: Decimal | None = Field(default=None, ge=Decimal("0.5"), le=Decimal(40))
+    hours: Hours | None = None
     assigned_agent_id: DbId | None = None
-
-    @field_validator("hours")
-    @classmethod
-    def hours_step(cls, v: Decimal | None) -> Decimal | None:
-        return _validate_half_hour_step(v)
 
     @model_validator(mode="after")
     def reject_explicit_null_for_non_nullable_fields(self) -> "TicketUpdate":

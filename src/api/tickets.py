@@ -1,4 +1,3 @@
-from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
@@ -10,6 +9,7 @@ from ..repositories import ticket_repository
 from ..schemas.common import DbId, DbIdPath, DbText
 from ..schemas.errors import FieldConflict
 from ..schemas.ticket import (
+    Hours,
     ResolutionCreate,
     SortField,
     SortOrder,
@@ -20,7 +20,7 @@ from ..schemas.ticket import (
     TicketUpdate,
 )
 from ..schemas.ticket_import import ImportMode, ImportResult
-from ..services.ticket_import_service import MalformedCsvError, import_tickets_csv
+from ..services.ticket_import_service import ImportConflictError, MalformedCsvError, import_tickets_csv
 from ..services.ticket_lifecycle import AgentRequiredError, LifecycleError
 from ..services.ticket_service import (
     DuplicateTicketIdError,
@@ -35,12 +35,17 @@ from .errors import CONFLICT_RESPONSE, ConflictError, validation_error
 router = APIRouter(prefix="/tickets", tags=["tickets"])
 
 MAX_IMPORT_FILE_SIZE = 5 * 1024 * 1024  # 5 MB (requirements.md FR13)
+IMPORT_SIZE_ERROR = "File exceeds the 5 MB limit"
 
+# requirements.md FR12.
+MAX_PAGE_SIZE = 100
 # OFFSET is a BIGINT, and (page - 1) * page_size must fit in it, so this is
-# the largest page that can be asked for at the maximum page size.
-MAX_PAGE = (2**63 - 1) // 100
+# the largest page that can be asked for at the maximum page size. Derived
+# from MAX_PAGE_SIZE so raising that limit cannot reopen the overflow.
+MAX_PAGE = (2**63 - 1) // MAX_PAGE_SIZE
 
-# A text filter compared against a text column, so it can't hold NUL.
+# A text filter compared against a text column. It can't hold NUL because
+# reject_nul_in_url checks every query value, not because of this type.
 TextFilter = Annotated[DbText | None, Query()]
 
 
@@ -73,26 +78,30 @@ async def create(
         raise validation_error("body", "assigned_agent_id", str(exc))
 
 
-@router.post("/import", response_model=ImportResult)
+@router.post("/import", response_model=ImportResult, responses=CONFLICT_RESPONSE)
 async def import_csv(
     file: UploadFile = File(...),
     mode: ImportMode = Query(default="create"),
     current_user: User = Depends(require_role(Role.ADMIN)),
     session: AsyncSession = Depends(get_session),
 ) -> ImportResult:
-    # Reads at most one byte past the limit, so an oversized upload is
-    # refused without ever holding the whole file in memory.
+    # By the time this runs, the multipart parser has already received the
+    # whole body, so this check alone would not stop a huge upload. The
+    # server-side cap is UploadSizeLimit (src/api/upload_limit.py), which
+    # refuses an oversized request body before it is read. This check is
+    # the exact limit on the file itself, without the multipart framing.
     content = await file.read(MAX_IMPORT_FILE_SIZE + 1)
     if len(content) > MAX_IMPORT_FILE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail="File exceeds the 5 MB limit",
-        )
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=IMPORT_SIZE_ERROR)
 
     try:
         return await import_tickets_csv(session, content, mode)
     except MalformedCsvError as exc:
         raise validation_error("file", "file", str(exc))
+    except ImportConflictError:
+        raise ConflictError(
+            "Other requests created tickets from this file during the import. Nothing was imported, so retry it.", []
+        ) from None
 
 
 @router.get("/summary", response_model=TicketSummary)
@@ -115,12 +124,12 @@ async def list_tickets(
     customer: TextFilter = None,
     priority: Priority | None = Query(default=None),
     status_: Status | None = Query(default=None, alias="status"),
-    hours: Decimal | None = Query(default=None),
+    hours: Annotated[Hours | None, Query()] = None,
     assigned_agent_id: Annotated[DbId | None, Query()] = None,
     sort: SortField = Query(default="created_at"),
     order: SortOrder = Query(default="desc"),
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
-    page_size: int = Query(default=30, ge=1, le=100),
+    page_size: int = Query(default=30, ge=1, le=MAX_PAGE_SIZE),
 ) -> TicketPage:
     items, total = await ticket_repository.list_tickets(
         session,

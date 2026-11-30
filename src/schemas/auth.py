@@ -1,10 +1,10 @@
 from pydantic import BaseModel, Field
 
-from .common import DbText, Password
+from .common import DbText, Password, RequestModel
 from .user import Email
 
 
-class LoginRequest(BaseModel):
+class LoginRequest(RequestModel):
     # Deliberately no length or format rules on either field: login must
     # not reveal anything about what a valid username or password looks
     # like. The NUL check only stops a value the database can't compare.
@@ -17,16 +17,16 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
 
 
-class ChangePasswordRequest(BaseModel):
+class ChangePasswordRequest(RequestModel):
     current_password: str
     new_password: Password
 
 
-class PasswordResetRequest(BaseModel):
+class PasswordResetRequest(RequestModel):
     email: Email
 
 
-class PasswordResetConfirm(BaseModel):
+class PasswordResetConfirm(RequestModel):
     code: DbText = Field(min_length=1, max_length=200)
     new_password: Password
 
