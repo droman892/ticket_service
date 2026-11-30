@@ -15,7 +15,8 @@ Hook entry points:
 Individual gates:
   terms               blocked terms in files, history, or text on stdin
   secrets             likely credentials, and files that should never be committed
-  lint                ruff, including debugger calls and stray print()
+  lint                ruff check, including debugger calls and stray print(),
+                      and ruff format --check
   typecheck           mypy
   build               dependency consistency, byte-compilation, app import,
                       single migration head
@@ -396,7 +397,10 @@ def run_tool(gate: str, command: list[str], env: dict[str, str] | None = None) -
 
 
 def cmd_lint(_: argparse.Namespace) -> bool:
-    return run_tool("lint (ruff)", [sys.executable, "-m", "ruff", "check", "."])
+    # Both run even when the first fails, so one pass lists everything to fix.
+    ok = run_tool("lint (ruff)", [sys.executable, "-m", "ruff", "check", "."])
+    ok &= run_tool("format (ruff)", [sys.executable, "-m", "ruff", "format", "--check", "."])
+    return ok
 
 
 def cmd_typecheck(_: argparse.Namespace) -> bool:
@@ -709,6 +713,20 @@ def lint_blobs(blobs: Iterable[Blob]) -> list[Finding]:
                     and not line.startswith(("Found ", "[*]", "No fixes"))
                 ):
                     findings.append(Finding(blob.path, line.strip()))
+        # Content on stdin skips the format exclude list (alembic/versions)
+        # unless --force-exclude is given. Exit 1 means "would reformat".
+        proc = subprocess.run(
+            [sys.executable, "-m", "ruff", "format", "--check", "--force-exclude", "--stdin-filename", blob.path, "-"],
+            cwd=ROOT,
+            input=blob.data,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 1:
+            findings.append(Finding(blob.path, f"not formatted. Run `ruff format {blob.path}`, then stage it again"))
+        elif proc.returncode != 0:
+            error = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+            findings.append(Finding(blob.path, f"ruff format failed: {error[0] if error else proc.returncode}"))
     return findings
 
 

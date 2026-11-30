@@ -201,7 +201,7 @@ Every gate lives once in `scripts/repo_checks.py`. The Git hooks and GitHub Acti
 |---|---|---|---|---|
 | `terms` | Blocked third-party tool names or co-author trailers in files, paths, commit messages, author identities, branch names, pull requests or repository metadata | staged files and message | pushed commits and refs | full tree and history |
 | `secrets` | Keys, tokens, credentials in URLs, high-entropy values in secret-named variables, and files such as `.env` or `*.pem` | staged files | pushed tree | tree, plus gitleaks over all history |
-| `lint` | Ruff findings, including leftover `print()` and `breakpoint()` calls | yes | yes | yes |
+| `lint` | Ruff findings, including leftover `print()` and `breakpoint()` calls, or code that `ruff format` would change (migrations in `alembic/versions/` are excluded) | yes | yes | yes |
 | `typecheck` | mypy errors | | yes | yes |
 | `build` | Inconsistent dependencies, a module that does not compile, an app that does not import, or more than one migration head | | yes | yes |
 | `docs` | A setting missing from `.env.example`, an API route missing from the docs, or a file path, link or ADR in the docs that does not exist | | yes | yes |
