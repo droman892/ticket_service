@@ -1,6 +1,8 @@
-from pydantic import BaseModel, Field
+from typing import Annotated
 
-from .common import DbText, Password, RequestModel
+from pydantic import BaseModel, StringConstraints
+
+from .common import NUL_FREE, DbText, Password, RequestModel
 from .user import Email
 
 
@@ -27,7 +29,7 @@ class PasswordResetRequest(RequestModel):
 
 
 class PasswordResetConfirm(RequestModel):
-    code: DbText = Field(min_length=1, max_length=200)
+    code: Annotated[str, StringConstraints(min_length=1, max_length=200), NUL_FREE]
     new_password: Password
 
 

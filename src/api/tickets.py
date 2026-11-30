@@ -44,8 +44,9 @@ MAX_PAGE_SIZE = 100
 # from MAX_PAGE_SIZE so raising that limit cannot reopen the overflow.
 MAX_PAGE = (2**63 - 1) // MAX_PAGE_SIZE
 
-# A text filter compared against a text column. It can't hold NUL because
-# reject_nul_in_url checks every query value, not because of this type.
+# A text filter compared against a text column. DbText rejects NUL, and
+# reject_nul_in_url also checks every query value, including ones typed as
+# a plain `str`.
 TextFilter = Annotated[DbText | None, Query()]
 
 

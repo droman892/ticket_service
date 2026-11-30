@@ -1,4 +1,7 @@
+import asyncio
+import contextlib
 import logging
+import time
 from collections.abc import AsyncIterator, Callable
 
 import pytest
@@ -22,15 +25,18 @@ def _unreachable_url() -> URL:
     return make_url(get_settings().test_database_url).set(host="127.0.0.1", port=9)
 
 
+SessionsOn = Callable[[str | URL], AsyncEngine]
+
+
 @pytest_asyncio.fixture
-async def sessions_on(client: AsyncClient) -> AsyncIterator[Callable[[str | URL], None]]:
+async def sessions_on(client: AsyncClient) -> AsyncIterator[SessionsOn]:
     """Call it with a database URL and the app's sessions for the rest of
-    the test use their own engine on that URL. A broken or cancelled
-    connection then cannot spoil the shared test transaction that the
-    client fixture otherwise hands to every request."""
+    the test use their own engine on that URL, which it returns. A broken
+    or cancelled connection then cannot spoil the shared test transaction
+    that the client fixture otherwise hands to every request."""
     engines: list[AsyncEngine] = []
 
-    def use(database_url: str | URL) -> None:
+    def use(database_url: str | URL) -> AsyncEngine:
         engine = create_async_engine(database_url)
         engines.append(engine)
 
@@ -39,6 +45,7 @@ async def sessions_on(client: AsyncClient) -> AsyncIterator[Callable[[str | URL]
                 yield session
 
         app.dependency_overrides[get_session] = override_get_session
+        return engine
 
     previous = app.dependency_overrides[get_session]
     yield use
@@ -62,16 +69,19 @@ async def test_health_ignores_an_invalid_bearer_token(client: AsyncClient) -> No
     assert response.json() == {"status": "ok"}
 
 
-async def test_health_ends_its_transaction_before_responding(client: AsyncClient, db_session: AsyncSession) -> None:
-    await client.get("/health")
+async def test_health_hands_its_connection_back_before_responding(sessions_on: SessionsOn, client: AsyncClient) -> None:
+    engine = sessions_on(get_settings().test_database_url)
 
-    # The session is not left holding its connection "idle in transaction"
-    # until the request is torn down.
-    assert not db_session.in_transaction()
+    response = await client.get("/health")
+
+    # A monitor polling every few seconds must not keep a connection
+    # checked out between polls.
+    assert response.status_code == 200
+    assert engine.pool.checkedout() == 0  # type: ignore[attr-defined]
 
 
 async def test_health_returns_503_without_internal_detail_when_the_database_is_unreachable(
-    sessions_on: Callable[[str | URL], None],
+    sessions_on: SessionsOn,
     client: AsyncClient,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -93,7 +103,7 @@ async def test_health_returns_503_without_internal_detail_when_the_database_is_u
 
 
 async def test_health_returns_503_when_the_database_does_not_exist(
-    sessions_on: Callable[[str | URL], None], client: AsyncClient
+    sessions_on: SessionsOn, client: AsyncClient
 ) -> None:
     # The server is up but refuses the connection. The driver raises this
     # while connecting, before SQLAlchemy can wrap it in its own exception.
@@ -105,8 +115,119 @@ async def test_health_returns_503_when_the_database_does_not_exist(
     assert response.json() == UNAVAILABLE_BODY
 
 
+class FreezableProxy:
+    """A TCP proxy to the test database that can stop forwarding.
+
+    Frozen, it holds everything in both directions while keeping the
+    connections open, which is how a stalled server or network path looks
+    to the driver. There is no error, just no answer. Thawed, it delivers
+    what it held, as a server that recovers would answer. pg_sleep cannot
+    show this, because a sleeping server still answers the driver's cancel
+    request at once."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self.target = (host, port)
+        self._thawed = asyncio.Event()
+        self._thawed.set()
+        self._server: asyncio.Server | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._writers: list[asyncio.StreamWriter] = []
+
+    def freeze(self) -> None:
+        self._thawed.clear()
+
+    def thaw(self) -> None:
+        self._thawed.set()
+
+    async def start(self) -> int:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        return int(self._server.sockets[0].getsockname()[1])
+
+    async def _handle(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
+        server_reader, server_writer = await asyncio.open_connection(*self.target)
+        self._writers += [client_writer, server_writer]
+        for source, sink in ((client_reader, server_writer), (server_reader, client_writer)):
+            task = asyncio.create_task(self._pipe(source, sink))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _pipe(self, source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
+        try:
+            with contextlib.suppress(ConnectionError):
+                while data := await source.read(65536):
+                    await self._thawed.wait()
+                    sink.write(data)
+                    await sink.drain()
+        finally:
+            # Passes a close on, as a direct connection would. The server
+            # answers a cancel request only by closing the connection.
+            sink.close()
+
+    async def close(self) -> None:
+        """Resets every connection at once. A graceful close would wait on
+        the peers, and Server.wait_closed() is skipped for the same reason,
+        because it waits for every accepted connection to finish."""
+        self.thaw()
+        if self._server is not None:
+            self._server.close()
+        for writer in self._writers:
+            writer.transport.abort()
+        for task in list(self._tasks):
+            task.cancel()
+        await asyncio.sleep(0)
+
+
+@pytest_asyncio.fixture
+async def proxy() -> AsyncIterator[FreezableProxy]:
+    url = make_url(get_settings().test_database_url)
+    running = FreezableProxy(url.host or "127.0.0.1", url.port or 5432)
+    yield running
+    await running.close()
+
+
+async def test_health_answers_on_time_when_the_database_stops_responding_mid_connection(
+    proxy: FreezableProxy,
+    sessions_on: SessionsOn,
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The first requests open and pool working connections. Then the
+    # database goes silent on them. Each probe times out, and nothing may
+    # wait on the silent connection, or the 503 arrives after the monitor
+    # has given up and the connection stays checked out.
+    port = await proxy.start()
+    engine = sessions_on(make_url(get_settings().test_database_url).set(host="127.0.0.1", port=port))
+    warm = await asyncio.gather(*(client.get("/health") for _ in range(3)))
+    assert [r.status_code for r in warm] == [200, 200, 200]
+    monkeypatch.setattr(health, "HEALTH_CHECK_TIMEOUT_SECONDS", 0.2)
+    proxy.freeze()
+
+    try:
+        # Several monitors polling at once, then one more poll after them.
+        started = time.monotonic()
+        overlapping = await asyncio.wait_for(asyncio.gather(*(client.get("/health") for _ in range(3))), timeout=3)
+        follow_up = await asyncio.wait_for(client.get("/health"), timeout=3)
+        elapsed = time.monotonic() - started
+        # Still frozen: every timed-out probe has let go of its connection.
+        if health._unwinding:
+            await asyncio.wait(set(health._unwinding), timeout=2)
+        unwinding_while_frozen = len(health._unwinding)
+        checked_out_while_frozen = engine.pool.checkedout()  # type: ignore[attr-defined]
+    finally:
+        proxy.thaw()
+
+    for response in [*overlapping, follow_up]:
+        assert response.status_code == 503
+        assert response.json() == UNAVAILABLE_BODY
+    assert elapsed < 2
+    assert unwinding_while_frozen == 0
+    assert checked_out_while_frozen == 0
+    # Once the database answers again, so does the health check.
+    assert (await client.get("/health")).status_code == 200
+
+
 async def test_health_returns_503_when_the_database_answers_too_slowly(
-    sessions_on: Callable[[str | URL], None], client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    sessions_on: SessionsOn, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A real statement on the real test database that outlasts the timeout.
     # The first request opens and pools the connection, so the timeout below

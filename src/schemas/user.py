@@ -1,10 +1,10 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 from ..models import Role
-from .common import Password, RequestModel, RequiredText, reject_nul
+from .common import NOT_BLANK, Password, RequestModel, reject_nul
 
 
 def _normalize_email(value: str) -> str:
@@ -21,8 +21,11 @@ def _normalize_email(value: str) -> str:
 Email = Annotated[str, Field(max_length=254), AfterValidator(_normalize_email)]
 
 
+Username = Annotated[str, StringConstraints(max_length=50), NOT_BLANK]
+
+
 class UserCreate(RequestModel):
-    username: RequiredText = Field(max_length=50)
+    username: Username
     email: Email
     password: Password
     role: Role

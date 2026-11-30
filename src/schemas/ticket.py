@@ -8,13 +8,14 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StringConstraints,
     ValidationInfo,
     field_validator,
     model_validator,
 )
 
 from ..models import Priority, ResolutionDecision, Status
-from .common import DbId, DbText, RequestModel, RequiredText
+from .common import NOT_BLANK, NUL_FREE, DbId, RequestModel
 
 MIN_HOURS = Decimal("0.5")
 MAX_HOURS = Decimal(40)
@@ -36,12 +37,11 @@ def _half_hour_step(value: Decimal) -> Decimal:
 # PostgreSQL numeric, so an unbounded filter fails in the driver as a 500.
 Hours = Annotated[Decimal, Field(ge=MIN_HOURS, le=MAX_HOURS), AfterValidator(_half_hour_step)]
 
-# max_length sits inside the type, not on the field, so that it still
-# applies to the string when the field is `Customer | None`. On the
-# optional field it would apply to the union instead, and Pydantic would
-# then report "items" rather than "characters", differently from create.
-Customer = Annotated[RequiredText, Field(max_length=30)]
-ResolutionNote = Annotated[DbText, Field(max_length=2000)]
+# max_length sits inside the type, before the validator, so that it still
+# applies to the string when the field is `Customer | None` and reports
+# "characters" on update the same as on create (see src/schemas/common.py).
+Customer = Annotated[str, StringConstraints(max_length=30), NOT_BLANK]
+ResolutionNote = Annotated[str, StringConstraints(max_length=2000), NUL_FREE]
 
 SortField = Literal[
     "ticket_id", "customer", "priority", "status", "hours", "assigned_agent_id", "created_at", "updated_at"

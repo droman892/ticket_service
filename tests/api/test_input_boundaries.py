@@ -273,7 +273,48 @@ async def test_a_too_long_customer_gets_the_same_error_on_update_as_on_create(
 # --- Whitespace-only text -----------------------------------------------
 
 
-async def test_a_whitespace_only_customer_is_rejected(
+# Python's str.strip() is the definition of whitespace here. It also removes
+# the ASCII separator controls \x1c-\x1f, which pydantic's own
+# strip_whitespace keeps, so a value made only of them would otherwise be
+# stored as an invisible name.
+WHITESPACE_ONLY = ["   ", "\t\n", "\x1f", "\x1c\x1d\x1e"]
+
+
+@pytest.mark.parametrize("blank", WHITESPACE_ONLY)
+async def test_a_whitespace_only_customer_is_rejected_as_blank_on_create_and_update(
+    blank: str,
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    created = await client.post(
+        "/tickets",
+        json={"ticket_id": "123456789", "customer": "Acme", "priority": "low", "hours": "1.0"},
+        headers=auth_headers(admin),
+    )
+    expected = {
+        "detail": "Request validation failed",
+        "errors": [{"field": "customer", "location": "body", "message": "must not be blank"}],
+    }
+
+    on_create = await client.post(
+        "/tickets",
+        json={"ticket_id": "987654321", "customer": blank, "priority": "low", "hours": "1.0"},
+        headers=auth_headers(admin),
+    )
+    on_update = await client.patch(
+        f"/tickets/{created.json()['id']}", json={"customer": blank}, headers=auth_headers(admin)
+    )
+
+    assert on_create.status_code == on_update.status_code == 422
+    assert on_create.json() == expected
+    assert on_update.json() == expected
+
+
+@pytest.mark.parametrize("blank", WHITESPACE_ONLY)
+async def test_a_whitespace_only_username_is_rejected_as_blank(
+    blank: str,
     client: AsyncClient,
     make_user: Callable[..., Awaitable[User]],
     auth_headers: Callable[[User], dict[str, str]],
@@ -281,13 +322,13 @@ async def test_a_whitespace_only_customer_is_rejected(
     admin = await make_user(username="admin1", role=Role.ADMIN)
 
     response = await client.post(
-        "/tickets",
-        json={"ticket_id": "123456789", "customer": "   ", "priority": "low", "hours": "1.0"},
+        "/users",
+        json={"username": blank, "email": "new@example.com", "password": "password123", "role": "agent"},
         headers=auth_headers(admin),
     )
 
     assert response.status_code == 422
-    assert response.json()["errors"][0]["field"] == "customer"
+    assert response.json()["errors"] == [{"field": "username", "location": "body", "message": "must not be blank"}]
 
 
 # --- NUL characters -----------------------------------------------------

@@ -8,7 +8,7 @@ then fails deeper down as a 500, instead of a 422 that names the field.
 from typing import Annotated, Any
 
 from fastapi import Path
-from pydantic import AfterValidator, BaseModel, Field, StringConstraints, field_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, field_validator
 
 from ..core.security import BCRYPT_MAX_BYTES
 
@@ -57,21 +57,42 @@ class RequestModel(BaseModel):
         return _reject_nul_anywhere(value)
 
 
-# Both text types below are plain string constraints, with no wrapping
-# validator, so a max_length added where they are used (on the field, or
-# inside a `| None`) still reports "String should have at most N
-# characters". A wrapping validator would turn it into Pydantic's generic
-# "N items after validation" message. NUL is rejected for every string by
-# RequestModel (bodies) and reject_nul_in_url (query and path), which is
-# why these types do not check it themselves.
+def _nul_free(value: Any) -> Any:
+    return reject_nul(value) if isinstance(value, str) else value
 
-# Any free text bound for a text column.
-DbText = str
 
-# Text that must say something: surrounding spaces are removed before the
-# length is checked, so "   " can't pass as a customer name and max_length
-# counts the text that is stored.
-RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+def _stripped_and_not_blank(value: Any) -> Any:
+    # Python's str.strip(), not pydantic's strip_whitespace, because the
+    # latter keeps the ASCII separator controls \x1c-\x1f and a value made
+    # only of them would pass as content.
+    if isinstance(value, str):
+        value = reject_nul(value).strip()
+        if not value:
+            raise ValueError("must not be blank")
+    return value
+
+
+# Free text bound for a text column. The type rejects NUL itself, so it
+# stays safe outside RequestModel, for example in a query parameter or a
+# plain BaseModel.
+NUL_FREE = BeforeValidator(_nul_free)
+
+# Text that must say something. Surrounding whitespace is removed first, so
+# "   " can't pass as a customer name. NUL is rejected too.
+NOT_BLANK = BeforeValidator(_stripped_and_not_blank)
+
+DbText = Annotated[str, NUL_FREE]
+RequiredText = Annotated[str, NOT_BLANK]
+
+# A text type with a length limit is written out in full, with the limit
+# before the validator, for example
+#   Customer = Annotated[str, StringConstraints(max_length=30), NOT_BLANK]
+# Pydantic then applies the limit to the string itself and reports "String
+# should have at most N characters", on a required and on an optional
+# (`| None`) field alike. A limit added on the field, or wrapped around
+# DbText or RequiredText, sits outside the validator, and Pydantic reports
+# its generic "N items after validation" instead. The validator still runs
+# first, so the limit counts the stripped text that is stored.
 
 
 def _within_bcrypt_limit(value: str) -> str:
