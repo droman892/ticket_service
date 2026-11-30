@@ -21,7 +21,12 @@ from .errors import validation_error
 # so we take control of that response ourselves instead.
 _bearer_scheme = HTTPBearer(auto_error=False)
 
-_UNAUTHORIZED = HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+
+def _unauthorized() -> HTTPException:
+    """A new exception for every 401. One shared instance would gain a
+    traceback segment on each raise and keep every request's frames, bearer
+    token included, alive for the life of the process."""
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
 
 
 async def get_current_user(
@@ -30,24 +35,24 @@ async def get_current_user(
     settings: Settings = Depends(get_settings),
 ) -> User:
     if credentials is None:
-        raise _UNAUTHORIZED
+        raise _unauthorized()
 
     try:
         payload = decode_access_token(credentials.credentials, settings)
     except InvalidTokenError:
-        raise _UNAUTHORIZED
+        raise _unauthorized() from None
 
     user_id = _user_id_from(payload["sub"])
     if user_id is None:
-        raise _UNAUTHORIZED
+        raise _unauthorized()
     user = await user_repository.get_by_id(session, user_id)
     if user is None or not user.is_active:
-        raise _UNAUTHORIZED
+        raise _unauthorized()
     # A token minted before the user's last password change carries an
     # older version and is rejected, which is what "changing your password
     # logs you out everywhere" means for a stateless token.
     if payload.get("ver") != user.token_version:
-        raise _UNAUTHORIZED
+        raise _unauthorized()
     return user
 
 
@@ -72,6 +77,7 @@ def require_role(*roles: Role) -> Callable[[User], Awaitable[User]]:
 
 def get_email_sender(settings: Settings = Depends(get_settings)) -> EmailSender:
     return partial(send_email, settings)
+
 
 async def reject_nul_in_url(request: Request) -> None:
     """App-wide dependency (src/main.py): no query or path value may hold a

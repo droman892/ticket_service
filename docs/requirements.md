@@ -115,7 +115,7 @@ Status: locked. The implementation follows this specification. Revised 2026-11-1
 21. A deactivated agent's existing tickets are **not** reassigned automatically; they remain assigned to that agent (queryable, visible in summaries) but are effectively frozen since the agent can no longer log in to edit them — an admin can still reassign or edit them (see §2 use case 7).
 
 ### Health/ops
-22. `GET /health` requires no auth, returns `200` with a body confirming API liveness and DB connectivity (e.g. a trivial `SELECT 1`), and fails `503` if the DB is unreachable.
+22. `GET /health` requires no auth and runs `SELECT 1` against the database with a 2-second limit that covers connecting as well as the query. It returns `200` with `{"status": "ok"}` when the database answers in time, and `503` with `{"status": "unavailable", "detail": "Database check failed"}` when it is unreachable, fails, or is too slow. The `503` body never says why the check failed, so it cannot reveal hostnames, driver messages or versions, and the reason goes to the server log as the exception type only. Both responses send `Cache-Control: no-store`. On success the probe returns its connection to the pool before the response is sent, and on failure the connection is released when the request ends.
 
 ### Passwords
 23. `POST /auth/change-password` (any logged-in user) takes `current_password` and `new_password`. A wrong current password fails `400` and changes nothing, so a stolen token alone cannot take over an account. Success returns `204`.
@@ -197,6 +197,11 @@ Status: locked. The implementation follows this specification. Revised 2026-11-1
    *Given* ticket `123456789` exists with `status=open`,
    *when* an admin imports a CSV in `update` mode with a row for `123456789` with `status=in_progress, customer="Other Co"`,
    *then* the response reports 1 updated and 0 skipped, and the ticket's status is `in_progress` and its customer is `"Other Co"`.
+
+14. **The health check reports the database without exposing it (FR22).**
+   *Given* no bearer token is sent,
+   *when* a monitor calls `GET /health` while the database is up,
+   *then* the response is `200` with `{"status": "ok"}`, *and when* the database is unreachable or does not answer within 2 seconds, the response is `503` with `{"status": "unavailable", "detail": "Database check failed"}` and contains no hostname, credentials, database name or driver message.
 
 ## 6. Non-goals (explicit)
 

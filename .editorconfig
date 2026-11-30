@@ -1,0 +1,36 @@
+# Editor settings shared across editors (https://editorconfig.org).
+#
+# Line endings are left to Git, because the index stores LF and
+# core.autocrlf decides what a checkout gets. Only files that
+# .gitattributes pins to LF get an end_of_line here, so the two never
+# disagree.
+
+root = true
+
+[*]
+charset = utf-8
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,json}]
+indent_size = 2
+
+[*.md]
+# Two trailing spaces are a hard line break in Markdown.
+trim_trailing_whitespace = false
+
+# Sample data is test input, and a leading or trailing space can be
+# deliberate (for example a padded id), so leave it exactly as written.
+[*.csv]
+trim_trailing_whitespace = false
+insert_final_newline = unset
+
+# These match .gitattributes. Shell scripts and Git hooks stay LF because
+# sh fails on CRLF line endings.
+[*.sh]
+end_of_line = lf
+
+[.githooks/*]
+end_of_line = lf

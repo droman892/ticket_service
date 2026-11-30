@@ -51,8 +51,8 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
         # a "CSV UTF-8" file. Plain utf-8 keeps it as part of the first
         # header name, and a valid file then fails the header check.
         text = content.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise MalformedCsvError("File is not valid UTF-8 text")
+    except UnicodeDecodeError as exc:
+        raise MalformedCsvError("File is not valid UTF-8 text") from exc
     if "\x00" in text:
         # PostgreSQL text can't hold NUL. A real CSV never contains one,
         # so it means a binary file renamed to .csv.

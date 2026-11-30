@@ -34,7 +34,7 @@ async def create(body: UserCreate, session: AsyncSession = Depends(get_session))
     try:
         return await create_user(session, body)
     except DuplicateUserError as exc:
-        raise _conflict(exc, body)
+        raise _conflict(exc, body) from None
 
 
 @router.get("", response_model=list[UserResponse])
@@ -51,6 +51,6 @@ async def update(user_id: DbIdPath, body: UserUpdate, session: AsyncSession = De
     try:
         return await update_user(session, user, body)
     except DuplicateUserError as exc:
-        raise _conflict(exc, body)
+        raise _conflict(exc, body) from None
     except LastAdminError as exc:
-        raise ConflictError(str(exc), [])
+        raise ConflictError(str(exc), []) from None

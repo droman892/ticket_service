@@ -63,7 +63,7 @@ async def create_user(session: AsyncSession, data: UserCreate) -> User:
         await session.flush()
     except IntegrityError as exc:
         await session.rollback()
-        raise DuplicateUserError(_conflicting_field(exc))
+        raise DuplicateUserError(_conflicting_field(exc)) from exc
 
     await session.commit()
     await session.refresh(user)
@@ -110,7 +110,7 @@ async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> Us
         await session.flush()
     except IntegrityError as exc:
         await session.rollback()
-        raise DuplicateUserError(_conflicting_field(exc))
+        raise DuplicateUserError(_conflicting_field(exc)) from exc
 
     await session.commit()
     await session.refresh(user)

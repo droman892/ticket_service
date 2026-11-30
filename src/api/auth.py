@@ -35,7 +35,7 @@ async def login(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
-        )
+        ) from None
 
     return TokenResponse(access_token=issue_token(user, settings))
 
@@ -49,7 +49,7 @@ async def change_password(
     try:
         await change_own_password(session, user, body.current_password, body.new_password)
     except IncorrectPasswordError:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect") from None
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -84,7 +84,7 @@ async def confirm_password_reset(
     try:
         await redeem_reset_code(session, body.code, body.new_password)
     except InvalidResetCodeError:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset code")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset code") from None
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

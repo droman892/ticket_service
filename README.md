@@ -2,7 +2,7 @@
 
 An authenticated backend API for managing support tickets: agents and admins log in, view and update tickets, bulk-import them from CSV, and pull status/priority/customer summaries. Built as the backend counterpart to [csv_extractor](../csv_extractor) — same ticket fields and validation rules, now served over HTTP with real users, roles, and a database instead of local file processing.
 
-**Status: early development.** Every endpoint in `docs/requirements.md` is implemented and tested except the health check. Still ahead: observability/hardening, a documented security review, and the full README/ADR pass.
+**Status: early development.** Every endpoint in `docs/requirements.md` is implemented and tested. Still ahead: observability/hardening, a documented security review, and the full README/ADR pass.
 
 ## Problem
 
@@ -20,7 +20,15 @@ Full detail on what each role can and can't do is in `docs/requirements.md`.
 
 See `docs/requirements.md` for the full, locked specification. At a high level: authenticated login, self-service password changes and emailed reset codes, ticket CRUD with an enforced seven-status lifecycle (`new` through `resolved` to `closed`, with the customer's accept/reject decision recorded and a closed ticket permanently immutable), per-agent ownership rules, filtered/paginated/sorted ticket listing, status/priority/customer summaries, and admin-only CSV bulk import with a per-row validation report.
 
-**Implemented so far:** `POST /auth/login` (bearer token, 60-minute TTL), password hashing, and the `get_current_user`/`require_role` dependencies every other endpoint builds on; `POST /auth/change-password` (any logged-in user, current password required) and `POST /auth/password-reset/request` and `/confirm` (an emailed single-use code), where any password change logs that user out everywhere; admin-only `GET /users`, `POST /users` and `PATCH /users/{id}` (no delete endpoint — accounts are deactivated, never removed); `POST /tickets`, `GET /tickets/{id}`, `PATCH /tickets/{id}` with ownership rules (an agent edits only their own assigned tickets and can never reassign one) and the lifecycle rules (every ticket starts `new`, moves only along the allowed transitions, and leaves `resolved` only through `POST /tickets/{id}/resolution`, where a rejection requires a note); `GET /tickets` (filter/sort on every column but `id`, default page size 30, max 100) and `GET /tickets/summary` (counts by status/priority/customer); admin-only `POST /tickets/import` (CSV, 5 MB cap, reuses the same validation as `POST /tickets` row by row, reports every skipped row with a reason rather than failing the whole file, and has a `create` mode that never touches existing tickets and an `update` mode that advances them where the lifecycle allows).
+**Implemented so far:**
+
+- `POST /auth/login` (bearer token, 60-minute TTL), password hashing, and the `get_current_user`/`require_role` dependencies every other endpoint builds on.
+- `POST /auth/change-password` (any logged-in user, current password required) and `POST /auth/password-reset/request` and `/confirm` (an emailed single-use code). Any password change logs that user out everywhere.
+- Admin-only `GET /users`, `POST /users` and `PATCH /users/{id}`. There is no delete endpoint, because accounts are deactivated, never removed.
+- `POST /tickets`, `GET /tickets/{id}` and `PATCH /tickets/{id}` with ownership rules and the lifecycle rules. An agent edits only their own assigned tickets and can never reassign one. Every ticket starts `new`, moves only along the allowed transitions, and leaves `resolved` only through `POST /tickets/{id}/resolution`, where a rejection requires a note.
+- `GET /tickets` (filter/sort on every column but `id`, default page size 30, max 100) and `GET /tickets/summary` (counts by status/priority/customer).
+- Admin-only `POST /tickets/import` (CSV, 5 MB cap). It reuses the same validation as `POST /tickets` row by row and reports every skipped row with a reason rather than failing the whole file. Its `create` mode never touches existing tickets, and its `update` mode advances them where the lifecycle allows.
+- An unauthenticated `GET /health` that reports whether the API can reach its database, for container healthchecks and uptime monitors.
 
 ## Architecture
 
@@ -38,7 +46,7 @@ src/
   schemas/         Pydantic request/response shapes
   core/            security (password hashing, JWT) and outgoing email
 alembic/           database migrations, generated from src/models
-tests/             mirrors src/; runs against a real Postgres test database
+tests/             mirrors src/ and runs against a real Postgres test database
 docs/
   requirements.md  full functional/non-functional spec, acceptance criteria
   adr/             architecture decision records
@@ -118,6 +126,16 @@ Start the API server (the database container must be running):
 
 The server keeps running until you stop it, so use a second terminal for other commands.
 
+### Checking health
+
+`GET /health` needs no token, so a container healthcheck or uptime monitor can call it directly.
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health
+```
+
+It returns `200` with `{"status": "ok"}` when the database answers `SELECT 1` within 2 seconds. Otherwise it returns `503` with `{"status": "unavailable", "detail": "Database check failed"}`. The body is a fixed message, so it never names the database host or the driver's error, and the log records only the exception type. Monitors should treat any status other than `200` as down. A pool that is fully busy under load can also produce a `503`, so a restart policy based on this check should allow a few consecutive failures before acting.
+
 ### Calling the API from the browser
 
 With the server running, open `http://127.0.0.1:8000/docs` for interactive API documentation generated from the code (Swagger UI, built from the OpenAPI description at `/openapi.json`). The root URL `/` has no route and returns `404`.
@@ -188,7 +206,7 @@ Every gate lives once in `scripts/repo_checks.py`. The Git hooks and GitHub Acti
 | `build` | Inconsistent dependencies, a module that does not compile, an app that does not import, or more than one migration head | | yes | yes |
 | `docs` | A setting missing from `.env.example`, an API route missing from the docs, or a file path, link or ADR in the docs that does not exist | | yes | yes |
 | `audit` | A dependency with a known vulnerability (pip-audit) | | yes | yes, and every Monday |
-| `tests` | Any failing test | | yes | yes |
+| `tests` | Any failing test, or total coverage below the floor (`fail_under` in `pyproject.toml`) | | yes | yes |
 
 The pre-push hook runs every gate even after one fails, so a single run lists everything to fix. It ends with a desktop notification that says whether the push went ahead. A full run takes about a minute, mostly the test suite. CI runs the tests against a throwaway PostgreSQL service container with a JWT secret generated for that run. The audit also runs every Monday, because new advisories are published against versions that have not changed. `--no-verify` skips a hook, but CI runs the same gates, so it only moves the failure to GitHub.
 
@@ -196,7 +214,7 @@ The blocked terms are stored as SHA-256 digests, so the list does not appear in 
 
 ## Security notes
 
-Full detail will live in `docs/security.md` once there's an API surface to review; headline expectations are captured in `docs/requirements.md` §4 (password hashing, parameterized queries only, server-side role checks, no secrets in code/logs/README).
+Full detail will live in `docs/security.md` once there's an API surface to review. Headline expectations are captured in `docs/requirements.md` §4 (password hashing, parameterized queries only, server-side role checks, no secrets in code/logs/README).
 
 Password reset follows ADR 0002. The reset request endpoint answers identically whether or not an account exists and sends its email in the background, so neither the response nor its timing reveals which addresses are registered. Reset codes are random, single-use, expire after 30 minutes, and are stored only as SHA-256 hashes. Each access token carries the user's `token_version`, which every password change increments, so a change revokes all earlier tokens instead of leaving them valid until expiry. Mailpit's ports are bound to `127.0.0.1` because its inbox holds live reset codes.
 
@@ -205,6 +223,8 @@ The CSV import's 5 MB cap is enforced in front of the route by `src/api/upload_l
 Dependencies are checked against the PyPI and OSV advisory databases with `pip-audit`, both in CI on a fresh install and in the pre-push hook on the local `.venv`. Any finding fails the check. An advisory can be accepted only by adding it to `ACCEPTED_ADVISORIES` in `scripts/repo_checks.py` with the reason and a date to revisit, so every exception is visible in review. Secrets are blocked before a commit is created, again before a push, and in CI, where gitleaks also scans the whole history. CI actions are pinned to commit SHAs, and the workflow token is read-only.
 
 ## Limitations
+
+`GET /health` is unauthenticated and each call briefly takes a connection from the database pool, so in production it should be rate-limited or reachable only from the internal network, enforced at the reverse proxy.
 
 No frontend and no cloud deployment. The first admin is created with a one-off command rather than a dedicated CLI. `GET /users` returns every account without pagination, which suits a support team's size but would need paging for a much larger user base. Login and reset requests are not rate limited, so repeated reset requests can flood a user's inbox, although each new code cancels the previous one. Reset emails carry a code to submit through the API rather than a link, because there is no frontend for a link to open. See `docs/requirements.md` §6 for the full list of non-goals.
 

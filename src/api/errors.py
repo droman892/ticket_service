@@ -18,7 +18,7 @@ class ConflictError(Exception):
 
 
 async def conflict_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, ConflictError)
+    assert isinstance(exc, ConflictError)  # noqa: S101 (narrows the type for mypy because Starlette only routes ConflictError here)
     return JSONResponse(
         status_code=status.HTTP_409_CONFLICT, content=exc.body.model_dump(mode="json", exclude_none=True)
     )
@@ -39,7 +39,7 @@ def _to_field_error(error: dict[str, Any]) -> FieldError:
 
 
 async def validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, RequestValidationError)
+    assert isinstance(exc, RequestValidationError)  # noqa: S101 (narrows the type for mypy because Starlette only routes RequestValidationError here)
     errors: Sequence[dict[str, Any]] = exc.errors()
     body = ValidationErrorResponse(detail="Request validation failed", errors=[_to_field_error(e) for e in errors])
     return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, content=body.model_dump(mode="json"))

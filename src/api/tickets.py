@@ -73,9 +73,9 @@ async def create(
         raise ConflictError(
             "ticket_id already exists",
             [FieldConflict(field="ticket_id", value=exc.ticket_id, existing_id=exc.existing_id)],
-        )
+        ) from None
     except InvalidAssignedAgentError as exc:
-        raise validation_error("body", "assigned_agent_id", str(exc))
+        raise validation_error("body", "assigned_agent_id", str(exc)) from None
 
 
 @router.post("/import", response_model=ImportResult, responses=CONFLICT_RESPONSE)
@@ -97,7 +97,7 @@ async def import_csv(
     try:
         return await import_tickets_csv(session, content, mode)
     except MalformedCsvError as exc:
-        raise validation_error("file", "file", str(exc))
+        raise validation_error("file", "file", str(exc)) from None
     except ImportConflictError:
         raise ConflictError(
             "Other requests created tickets from this file during the import. Nothing was imported, so retry it.", []
@@ -178,9 +178,9 @@ async def update(
     try:
         return await update_ticket(session, ticket, body)
     except LifecycleError as exc:
-        raise _lifecycle_conflict(exc, ticket)
+        raise _lifecycle_conflict(exc, ticket) from None
     except InvalidAssignedAgentError as exc:
-        raise validation_error("body", "assigned_agent_id", str(exc))
+        raise validation_error("body", "assigned_agent_id", str(exc)) from None
 
 
 @router.post(
@@ -198,7 +198,7 @@ async def resolve(
     try:
         return await record_resolution(session, ticket, body, current_user)
     except LifecycleError as exc:
-        raise _lifecycle_conflict(exc, ticket)
+        raise _lifecycle_conflict(exc, ticket) from None
 
 
 async def _get_ticket_to_edit(session: AsyncSession, ticket_id: int, current_user: User) -> Ticket:

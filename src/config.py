@@ -5,7 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The value shipped in .env.example. Long enough to pass the length check,
 # so it is refused by name.
-_EXAMPLE_JWT_SECRET = "changeme-generate-a-long-random-secret"
+_EXAMPLE_JWT_SECRET = "changeme-generate-a-long-random-secret"  # noqa: S105 (the placeholder to refuse, not a secret)
 
 
 class Settings(BaseSettings):
@@ -15,7 +15,9 @@ class Settings(BaseSettings):
     the environment (see .env.example for the shape).
     """
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+    # A refused value would otherwise be printed in the startup error, and
+    # a JWT secret that is too short is still a real secret in the logs.
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", hide_input_in_errors=True)
 
     database_url: str
     test_database_url: str

@@ -89,7 +89,7 @@ async def _seed(url: str, rows: int, agents: int) -> list[int]:
         )
         agent_ids = [r["id"] for r in await connection.fetch("SELECT id FROM users WHERE role = 'agent' ORDER BY id")]
 
-        rng = random.Random(42)
+        rng = random.Random(42)  # noqa: S311 (seeded so every run benchmarks the same data)
         records = []
         for n in range(rows):
             status = "new" if n % 10 == 0 else rng.choice(WORKING)
@@ -119,7 +119,7 @@ async def _seed(url: str, rows: int, agents: int) -> list[int]:
 def _listing_queries(agent_ids: list[int]) -> list[str]:
     """A spread of what the UI would ask: defaults, each filter, each sort,
     deep pages and combined filters."""
-    rng = random.Random(7)
+    rng = random.Random(7)  # noqa: S311 (seeded so every run sends the same queries)
     queries = ["/tickets", "/tickets?page=50", "/tickets?page=1000&page_size=100"]
     for _ in range(30):
         queries += [

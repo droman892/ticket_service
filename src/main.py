@@ -9,6 +9,7 @@ from .api.errors import (
     validation_error_handler,
 )
 from .api.deps import reject_nul_in_url
+from .api.health import router as health_router
 from .api.tickets import IMPORT_SIZE_ERROR, MAX_IMPORT_FILE_SIZE
 from .api.tickets import router as tickets_router
 from .api.upload_limit import UploadSizeLimit
@@ -28,6 +29,7 @@ app.add_middleware(
 )
 app.add_exception_handler(ConflictError, conflict_error_handler)
 app.add_exception_handler(RequestValidationError, validation_error_handler)
+app.include_router(health_router, responses=VALIDATION_RESPONSE)
 app.include_router(auth_router, responses=VALIDATION_RESPONSE)
 app.include_router(users_router, responses=VALIDATION_RESPONSE)
 app.include_router(tickets_router, responses=VALIDATION_RESPONSE)

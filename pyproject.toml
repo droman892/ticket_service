@@ -34,6 +34,7 @@ dependencies = [
 dev = [
     "pytest>=9",
     "pytest-asyncio>=0.24",
+    "pytest-cov>=7",
     "httpx>=0.27",
     "mypy>=1.10",
     "pip-audit>=2.7",
@@ -53,20 +54,73 @@ pythonpath = ["."]
 cache_dir = ".cache/pytest"
 asyncio_mode = "auto"
 
+[tool.coverage.run]
+source = ["src"]
+branch = true
+# SQLAlchemy's async engine switches between greenlets under each await.
+# Without "greenlet", coverage loses track of the coroutine at that switch
+# and reports the lines after `await session.execute(...)` as never run.
+# "thread" is listed too because FastAPI runs plain `def` dependencies
+# (get_settings, get_email_sender) in a worker thread, and once another
+# concurrency value is set, coverage traces other threads only when
+# "thread" is named as well.
+concurrency = ["greenlet", "thread"]
+data_file = ".cache/coverage/.coverage"
+
+[tool.coverage.report]
+# A floor that stops coverage dropping unnoticed, not a target. It sits a
+# few points under the measured total (95% in November 2026) so ordinary
+# changes do not trip it. Raise it as coverage improves.
+fail_under = 92
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "@overload",
+    "raise NotImplementedError",
+    'if __name__ == "__main__":',
+]
+
 [tool.ruff]
 target-version = "py313"
 cache-dir = ".cache/ruff"
 
 [tool.ruff.lint]
 # Listed explicitly because ruff's default set changes between releases,
-# and an upgrade should not change what "lint clean" means. Syntax and
-# import errors, undefined and unused names (E4, E7, E9, F), plus debugger
-# calls (T10) and print() (T20), so debug leftovers fail lint instead of
-# reaching a commit.
-select = ["E4", "E7", "E9", "F", "T10", "T20"]
+# so the chosen groups stay fixed. New rules that Ruff adds to these
+# groups may still appear on an upgrade. Syntax and import errors,
+# undefined and unused names (E4, E7, E9, F), plus debugger calls (T10)
+# and print() (T20), so debug leftovers fail lint instead of reaching a
+# commit. Security checks (S) catch shell and SQL string building, weak
+# randomness and hardcoded secrets. Bugbear (B) catches likely bugs such
+# as mutable defaults and exceptions raised inside `except` without
+# stating whether the caught one caused them. ASYNC catches blocking calls
+# inside async functions, which stall every request sharing the event
+# loop.
+select = ["E4", "E7", "E9", "F", "T10", "T20", "S", "B", "ASYNC"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI reads these default-argument calls once, at import, as markers
+# for what to inject. B008 exists for defaults that are mutated between
+# calls, and these never are. require_role builds one stateless checker
+# per route in the same way.
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.File",
+    "fastapi.Query",
+    "src.api.deps.require_role",
+]
 
 [tool.ruff.lint.per-file-ignores]
 # Command-line scripts report their results by printing.
 "scripts/**" = ["T20"]
+# The repo checks exist to run git, the Python tools and the OS notifier.
+# Each call passes a fixed argument list with no shell, so there is no
+# string for input to be spliced into, and the tools are found on PATH by
+# design.
+"scripts/repo_checks.py" = ["S603", "S607"]
+# pytest's assert rewriting is how tests check results, and test users
+# need literal passwords.
+"tests/**" = ["S101", "S105", "S106", "S107"]
 
 # mypy is configured in mypy.ini.

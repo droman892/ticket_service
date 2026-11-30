@@ -1,0 +1,53 @@
+# Weekly dependency update pull requests, and each one runs the full CI
+# workflow. There is no lockfile, so CI and a fresh clone already install
+# the newest Python releases pyproject.toml allows. Merging a pip update
+# only raises the declared minimum. Merging an actions update does change
+# what CI runs, because the workflows pin each action to one commit.
+#
+# Commit messages use the default "Bump <name> from <old> to <new>" form,
+# which matches the plain imperative style of this repository's history.
+version: 2
+updates:
+  - package-ecosystem: pip
+    # Dependencies live in pyproject.toml. There is no lockfile.
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    # Every requirement is a lower bound only (">=x"), so a new release is
+    # already allowed and the default strategy would usually leave the file
+    # alone. "increase" raises each lower bound to the release CI has just
+    # tested, so the declared minimum never falls behind what was verified.
+    versioning-strategy: increase
+    # Waits a week after a release before proposing it, which keeps a
+    # release that is yanked soon after publishing out of these pull
+    # requests. Without a lockfile it does not stop CI from installing that
+    # release. Security updates are not delayed.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      # One pull request a week for all minor and patch releases. Major
+      # releases still arrive one per pull request so each breaking change
+      # can be reviewed on its own. Several dependencies are below 1.0, and
+      # a minor bump there can break things (a new ruff minor release can
+      # add lint rules), so read their release notes even inside the group.
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    # "/" covers the workflows in .github/workflows. The actions there are
+    # pinned to full commit SHAs with a version comment, and Dependabot
+    # updates the SHA and the comment together. It does not raise security
+    # alerts for actions pinned to a SHA, so these weekly updates are the
+    # only signal.
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]

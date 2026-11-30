@@ -21,7 +21,8 @@ Individual gates:
                       single migration head
   docs                documentation agrees with the code
   audit               pip-audit, with the accepted-advisory list below
-  tests               pytest against the test database
+  tests               pytest against the test database, then the coverage
+                      floor (fail_under in pyproject.toml)
 
 Utilities:
   notify TITLE MSG    desktop notification (Windows, macOS, Linux)
@@ -308,8 +309,8 @@ _SECRET_PATTERNS = [
 # value must be quoted or fill the rest of an env-style line. Only a value
 # that looks random is reported, so placeholders and short test passwords
 # pass.
-_SECRET_NAME = r"\b[a-z0-9_]*(?:secret|token|passw(?:or)?d|api_?key|private_?key|credential)[a-z0-9_]*\b"
-_SECRET_VALUE = r"([A-Za-z0-9+/=_\-.~!@#$%^&*]{20,})"
+_SECRET_NAME = r"\b[a-z0-9_]*(?:secret|token|passw(?:or)?d|api_?key|private_?key|credential)[a-z0-9_]*\b"  # noqa: S105 (a detection pattern, not a secret)
+_SECRET_VALUE = r"([A-Za-z0-9+/=_\-.~!@#$%^&*]{20,})"  # noqa: S105 (a detection pattern, not a secret)
 _SECRET_ASSIGNMENT = re.compile(
     rf"""(?ix)
     {_SECRET_NAME} ["']? \s*[:=]\s* ["'] {_SECRET_VALUE} ["']
@@ -456,7 +457,38 @@ def cmd_tests(_: argparse.Namespace) -> bool:
         return report("tests (pytest)", [Finding(
             f"{host}:{port}", "the test database is not reachable. Start it with: docker compose up -d db"
         )])
-    return run_tool("tests (pytest)", [sys.executable, "-m", "pytest", "-q", "--no-header"])
+    # Coverage is measured during the run but judged afterwards, as its own
+    # line. --cov-report= keeps the per-file table out of pytest's output,
+    # so a test failure is not pushed off the end of what run_tool shows.
+    # --cov-fail-under=0 stops pytest-cov failing the run itself, because
+    # the floor is checked once, below.
+    ok = run_tool("tests (pytest)", [
+        sys.executable, "-m", "pytest", "-q", "--no-header", "--cov", "--cov-report=", "--cov-fail-under=0",
+    ])
+    if not ok:
+        return False  # coverage of a failing run means nothing
+    return _coverage_floor()
+
+
+_COVERAGE_TOTAL = re.compile(r"^TOTAL\b.*?(\d+(?:\.\d+)?)%\s*$", re.MULTILINE)
+
+
+def _coverage_floor() -> bool:
+    """Checks the data the test run left against fail_under in
+    pyproject.toml. The per-file table (lines and branches not run) is
+    shown only when the floor is not met. A pass shows just the total."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "coverage", "report"], cwd=ROOT, capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
+    total = _COVERAGE_TOTAL.search(proc.stdout)
+    if proc.returncode == 0:
+        print(f"[ok]   coverage floor (total {total.group(1) if total else '?'}%)")
+        return True
+    print("[FAIL] coverage floor (fail_under in pyproject.toml)")
+    for line in (proc.stdout + proc.stderr).strip().splitlines()[-60:]:
+        print(f"         {line}")
+    return False
 
 
 # --------------------------------------------------------------------------- docs

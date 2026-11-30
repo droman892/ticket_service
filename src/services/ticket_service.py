@@ -46,13 +46,13 @@ async def create_ticket(session: AsyncSession, data: TicketCreate) -> Ticket:
     session.add(ticket)
     try:
         await session.flush()
-    except IntegrityError:
+    except IntegrityError as exc:
         await session.rollback()
         # Looked up after the failed insert, not before: the unique
         # constraint stays the real guard, and this query only enriches
         # the error for the caller.
         existing = await ticket_repository.get_by_ticket_id(session, data.ticket_id)
-        raise DuplicateTicketIdError(data.ticket_id, existing.id if existing else None)
+        raise DuplicateTicketIdError(data.ticket_id, existing.id if existing else None) from exc
 
     await session.commit()
     await session.refresh(ticket)

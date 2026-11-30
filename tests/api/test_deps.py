@@ -4,8 +4,10 @@ import jwt
 import pytest
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
+from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api import deps
 from src.api.deps import get_current_user, require_role
 from src.config import get_settings
 from src.core.security import create_access_token, hash_password
@@ -129,3 +131,39 @@ async def test_a_validly_signed_token_with_bad_claims_is_a_401_not_a_server_erro
         await get_current_user(credentials=_bearer(token), session=db_session, settings=settings)
 
     assert exc_info.value.status_code == 401
+
+
+def test_the_auth_dependency_module_holds_no_exception_instance() -> None:
+    # An exception raised again and again keeps its traceback growing, and
+    # every frame in it (bearer token included) stays alive, so each 401
+    # must be a fresh object.
+    shared = [name for name, value in vars(deps).items() if isinstance(value, BaseException)]
+
+    assert shared == []
+
+
+async def test_each_401_is_a_new_exception_with_its_own_short_traceback(db_session: AsyncSession) -> None:
+    raised = []
+    for _ in range(3):
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(credentials=None, session=db_session, settings=get_settings())
+        raised.append(exc_info.value)
+
+    def depth(exc: BaseException) -> int:
+        count, tb = 0, exc.__traceback__
+        while tb is not None:
+            count, tb = count + 1, tb.tb_next
+        return count
+
+    assert len({id(exc) for exc in raised}) == 3
+    assert depth(raised[0]) == depth(raised[2])
+
+
+async def test_a_request_without_a_token_gets_the_same_401_body_and_headers(client: AsyncClient) -> None:
+    first = await client.get("/tickets")
+    second = await client.get("/tickets", headers={"Authorization": "Bearer not-a-jwt"})
+
+    for response in (first, second):
+        assert response.status_code == 401
+        assert response.json() == {"detail": "Not authenticated"}
+        assert "www-authenticate" not in response.headers

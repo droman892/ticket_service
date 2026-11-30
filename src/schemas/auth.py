@@ -14,7 +14,7 @@ class LoginRequest(RequestModel):
 
 class TokenResponse(BaseModel):
     access_token: str
-    token_type: str = "bearer"
+    token_type: str = "bearer"  # noqa: S105 (the OAuth2 token type name, not a secret)
 
 
 class ChangePasswordRequest(RequestModel):
