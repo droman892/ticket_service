@@ -29,9 +29,6 @@ async def lock_active_admin_ids(session: AsyncSession) -> list[int]:
     the other both see one other admin left and both succeed, leaving
     none. Locking makes the second wait and then count again."""
     result = await session.execute(
-        select(User.id)
-        .where(User.role == Role.ADMIN, User.is_active.is_(True))
-        .order_by(User.id)
-        .with_for_update()
+        select(User.id).where(User.role == Role.ADMIN, User.is_active.is_(True)).order_by(User.id).with_for_update()
     )
     return list(result.scalars().all())

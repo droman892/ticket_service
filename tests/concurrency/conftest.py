@@ -29,9 +29,7 @@ from src.db import get_session
 from src.main import app
 from src.models import Role, User
 
-_EMPTY_ALL_TABLES = text(
-    "TRUNCATE ticket_resolutions, password_reset_tokens, tickets, users RESTART IDENTITY CASCADE"
-)
+_EMPTY_ALL_TABLES = text("TRUNCATE ticket_resolutions, password_reset_tokens, tickets, users RESTART IDENTITY CASCADE")
 
 
 @pytest_asyncio.fixture
@@ -62,7 +60,7 @@ async def live_client(session_factory: async_sessionmaker[AsyncSession]) -> Asyn
             yield session
 
     app.dependency_overrides[get_session] = override_get_session
-    app.dependency_overrides[get_email_sender] = lambda: (lambda to, subject, body: None)
+    app.dependency_overrides[get_email_sender] = lambda: lambda to, subject, body: None
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
     app.dependency_overrides.pop(get_session, None)

@@ -35,7 +35,9 @@ def _to_field_error(error: dict[str, Any]) -> FieldError:
     location, *path = error["loc"]
     message = str(error["msg"]).removeprefix("Value error, ")
     # A loc of just ("body",) means the body itself was missing or not JSON.
-    return FieldError(field=".".join(str(part) for part in path) or str(location), location=str(location), message=message)
+    return FieldError(
+        field=".".join(str(part) for part in path) or str(location), location=str(location), message=message
+    )
 
 
 async def validation_error_handler(request: Request, exc: Exception) -> JSONResponse:

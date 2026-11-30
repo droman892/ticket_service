@@ -6,7 +6,13 @@ from src.models import Role, User
 
 
 async def _make_user(session: AsyncSession, *, username: str, password: str, is_active: bool = True) -> User:
-    user = User(username=username, email=f"{username}@example.com", password_hash=hash_password(password), role=Role.AGENT, is_active=is_active)
+    user = User(
+        username=username,
+        email=f"{username}@example.com",
+        password_hash=hash_password(password),
+        role=Role.AGENT,
+        is_active=is_active,
+    )
     session.add(user)
     await session.flush()
     return user

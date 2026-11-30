@@ -269,11 +269,13 @@ async def test_a_ticket_created_during_an_import_is_reported_as_a_duplicate_row_
         "inserted": 1,
         "updated": 0,
         "skipped": 1,
-        "errors": [{
-            "row_number": 3,
-            "ticket_id": "222222222",
-            "reason": "duplicate ticket_id: already exists (use mode=update to change it)",
-        }],
+        "errors": [
+            {
+                "row_number": 3,
+                "ticket_id": "222222222",
+                "reason": "duplicate ticket_id: already exists (use mode=update to change it)",
+            }
+        ],
     }
     async with session_factory() as check:
         customers = (await check.scalars(select(Ticket.customer).order_by(Ticket.ticket_id))).all()

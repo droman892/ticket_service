@@ -26,9 +26,7 @@ class User(Base):
     # change fail get_current_user's check — the only way to revoke a
     # stateless JWT short of waiting out its expiry.
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    role: Mapped[Role] = mapped_column(
-        Enum(Role, name="role", values_callable=lambda e: [m.value for m in e])
-    )
+    role: Mapped[Role] = mapped_column(Enum(Role, name="role", values_callable=lambda e: [m.value for m in e]))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

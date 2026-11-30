@@ -16,7 +16,10 @@ from src.services.user_service import (
 
 
 async def test_create_user_hashes_the_password_and_returns_the_user(db_session: AsyncSession) -> None:
-    user = await create_user(db_session, UserCreate(username="agent1", email="agent1@example.com", password="a-real-password", role=Role.AGENT))
+    user = await create_user(
+        db_session,
+        UserCreate(username="agent1", email="agent1@example.com", password="a-real-password", role=Role.AGENT),
+    )
 
     assert user.id is not None
     assert user.password_hash != "a-real-password"
@@ -29,7 +32,10 @@ async def test_create_user_rejects_a_duplicate_username(
     await make_user(username="agent1")
 
     with pytest.raises(DuplicateUserError):
-        await create_user(db_session, UserCreate(username="agent1", email="agent1@example.com", password="a-real-password", role=Role.AGENT))
+        await create_user(
+            db_session,
+            UserCreate(username="agent1", email="agent1@example.com", password="a-real-password", role=Role.AGENT),
+        )
 
 
 async def test_update_user_can_change_role_and_deactivate(

@@ -44,7 +44,9 @@ class Settings(BaseSettings):
     @classmethod
     def not_the_example_placeholder(cls, value: str) -> str:
         if value == _EXAMPLE_JWT_SECRET:
-            raise ValueError("is still the .env.example placeholder. Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
+            raise ValueError(
+                'is still the .env.example placeholder. Generate one with: python -c "import secrets; print(secrets.token_urlsafe(48))"'
+            )
         return value
 
 

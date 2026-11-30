@@ -79,7 +79,7 @@ def _route_path(scope: Scope) -> str:
     an exact comparison against it would silently switch the cap off."""
     path: str = scope["path"]
     root: str = scope.get("root_path", "")
-    return path[len(root):] if root and path.startswith(root) else path
+    return path[len(root) :] if root and path.startswith(root) else path
 
 
 def _content_length(scope: Scope) -> int | None:

@@ -39,7 +39,9 @@ async def test_every_invalid_field_is_reported_not_just_the_first(
     agent = await make_user(username="agent1")
 
     response = await client.post(
-        "/tickets", json={"ticket_id": "12", "customer": "Acme", "priority": "urgent", "hours": 1.3}, headers=auth_headers(agent)
+        "/tickets",
+        json={"ticket_id": "12", "customer": "Acme", "priority": "urgent", "hours": 1.3},
+        headers=auth_headers(agent),
     )
 
     assert response.status_code == 422

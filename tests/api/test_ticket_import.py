@@ -139,11 +139,13 @@ async def test_a_header_with_a_repeated_column_is_rejected(
     assert response.status_code == 422
     assert response.json() == {
         "detail": "Request validation failed",
-        "errors": [{
-            "field": "file",
-            "location": "file",
-            "message": "CSV header must be exactly: customer, hours, priority, status, ticket_id",
-        }],
+        "errors": [
+            {
+                "field": "file",
+                "location": "file",
+                "message": "CSV header must be exactly: customer, hours, priority, status, ticket_id",
+            }
+        ],
     }
 
 

@@ -127,9 +127,15 @@ async def test_sort_by_hours_descending(
     auth_headers: Callable[[User], dict[str, str]],
 ) -> None:
     admin = await make_user(username="admin1", role=Role.ADMIN)
-    db_session.add(Ticket(ticket_id="111111111", customer="A", priority=Priority.LOW, status=Status.OPEN, hours=Decimal("1.0")))
-    db_session.add(Ticket(ticket_id="222222222", customer="B", priority=Priority.LOW, status=Status.OPEN, hours=Decimal("5.0")))
-    db_session.add(Ticket(ticket_id="333333333", customer="C", priority=Priority.LOW, status=Status.OPEN, hours=Decimal("3.0")))
+    db_session.add(
+        Ticket(ticket_id="111111111", customer="A", priority=Priority.LOW, status=Status.OPEN, hours=Decimal("1.0"))
+    )
+    db_session.add(
+        Ticket(ticket_id="222222222", customer="B", priority=Priority.LOW, status=Status.OPEN, hours=Decimal("5.0"))
+    )
+    db_session.add(
+        Ticket(ticket_id="333333333", customer="C", priority=Priority.LOW, status=Status.OPEN, hours=Decimal("3.0"))
+    )
     await db_session.flush()
 
     response = await client.get("/tickets?sort=hours&order=desc", headers=auth_headers(admin))
@@ -173,9 +179,7 @@ async def test_summary_counts_by_status_priority_and_customer(
 ) -> None:
     agent = await make_user(username="agent1", role=Role.AGENT)
     db_session.add(
-        Ticket(
-            ticket_id="111111111", customer="Acme", priority=Priority.HIGH, status=Status.OPEN, hours=Decimal("1.0")
-        )
+        Ticket(ticket_id="111111111", customer="Acme", priority=Priority.HIGH, status=Status.OPEN, hours=Decimal("1.0"))
     )
     db_session.add(
         Ticket(

@@ -13,7 +13,10 @@ from sqlalchemy import URL
 
 from src.config import Settings
 
-_REQUIRED = {"database_url": "postgresql+asyncpg://u:p@127.0.0.1/db", "test_database_url": "postgresql+asyncpg://u:p@127.0.0.1/t"}
+_REQUIRED = {
+    "database_url": "postgresql+asyncpg://u:p@127.0.0.1/db",
+    "test_database_url": "postgresql+asyncpg://u:p@127.0.0.1/t",
+}
 
 
 @pytest.mark.parametrize("secret", ["", "changeme", "x" * 31, "changeme-generate-a-long-random-secret"])

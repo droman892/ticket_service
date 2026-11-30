@@ -15,9 +15,7 @@ from src.models import Role, User
 ROWS = "ticket_id,customer,priority,status,hours\r\n111111111,Acme,low,new,1.5\r\n"
 
 
-async def _import(
-    client: AsyncClient, headers: dict[str, str], content: bytes
-) -> tuple[int, dict[str, object]]:
+async def _import(client: AsyncClient, headers: dict[str, str], content: bytes) -> tuple[int, dict[str, object]]:
     response = await client.post(
         "/tickets/import", files={"file": ("tickets.csv", content, "text/csv")}, headers=headers
     )

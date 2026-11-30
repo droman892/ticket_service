@@ -68,9 +68,7 @@ async def db_session() -> AsyncIterator[AsyncSession]:
         # shared test session — e.g. a helper-created `agent` — and a plain
         # attribute access on one afterward would try an implicit lazy-load
         # outside the async context and crash with MissingGreenlet.
-        session = AsyncSession(
-            bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False
-        )
+        session = AsyncSession(bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False)
         try:
             yield session
         finally:

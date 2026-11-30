@@ -39,7 +39,13 @@ def test_access_token_round_trips_its_claims() -> None:
 def test_expired_token_is_rejected() -> None:
     now = datetime.now(UTC)
     expired = jwt.encode(
-        {"sub": "1", "role": "agent", "ver": 0, "iat": now - timedelta(minutes=120), "exp": now - timedelta(minutes=60)},
+        {
+            "sub": "1",
+            "role": "agent",
+            "ver": 0,
+            "iat": now - timedelta(minutes=120),
+            "exp": now - timedelta(minutes=60),
+        },
         _SETTINGS.jwt_secret,
         algorithm="HS256",
     )

@@ -105,11 +105,7 @@ async def list_tickets(
     # a sort key — FR11 excludes it) so pagination stays stable when the
     # chosen sort field has duplicate values across many rows.
     items_stmt = (
-        select(Ticket)
-        .where(*filters)
-        .order_by(ordering, Ticket.id)
-        .offset((page - 1) * page_size)
-        .limit(page_size)
+        select(Ticket).where(*filters).order_by(ordering, Ticket.id).offset((page - 1) * page_size).limit(page_size)
     )
     items = list((await session.execute(items_stmt)).scalars().all())
 

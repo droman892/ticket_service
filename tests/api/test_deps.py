@@ -28,7 +28,9 @@ def _bearer(token: str) -> HTTPAuthorizationCredentials:
 async def test_get_current_user_returns_the_user_for_a_valid_token(db_session: AsyncSession) -> None:
     user = await _make_user(db_session)
     settings = get_settings()
-    token = create_access_token(user_id=user.id, role=user.role.value, token_version=user.token_version, settings=settings)
+    token = create_access_token(
+        user_id=user.id, role=user.role.value, token_version=user.token_version, settings=settings
+    )
 
     result = await get_current_user(credentials=_bearer(token), session=db_session, settings=settings)
 
@@ -56,7 +58,9 @@ async def test_get_current_user_rejects_a_deactivated_user_even_with_a_valid_tok
 ) -> None:
     user = await _make_user(db_session, is_active=False)
     settings = get_settings()
-    token = create_access_token(user_id=user.id, role=user.role.value, token_version=user.token_version, settings=settings)
+    token = create_access_token(
+        user_id=user.id, role=user.role.value, token_version=user.token_version, settings=settings
+    )
 
     with pytest.raises(HTTPException) as exc_info:
         await get_current_user(credentials=_bearer(token), session=db_session, settings=settings)
@@ -125,7 +129,9 @@ async def test_a_validly_signed_token_with_bad_claims_is_a_401_not_a_server_erro
     # token issuer could, and the dependency must fail closed with a 401.
     settings = get_settings()
     now = datetime.now(UTC)
-    token = jwt.encode({**claims, "iat": now, "exp": now + timedelta(minutes=5)}, settings.jwt_secret, algorithm="HS256")
+    token = jwt.encode(
+        {**claims, "iat": now, "exp": now + timedelta(minutes=5)}, settings.jwt_secret, algorithm="HS256"
+    )
 
     with pytest.raises(HTTPException) as exc_info:
         await get_current_user(credentials=_bearer(token), session=db_session, settings=settings)

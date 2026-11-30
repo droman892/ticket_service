@@ -15,7 +15,12 @@ async def test_admin_can_create_a_user(
 
     response = await client.post(
         "/users",
-        json={"username": "new_agent", "email": "new_agent@example.com", "password": "a-real-password", "role": "agent"},
+        json={
+            "username": "new_agent",
+            "email": "new_agent@example.com",
+            "password": "a-real-password",
+            "role": "agent",
+        },
         headers=auth_headers(admin),
     )
 
@@ -60,7 +65,12 @@ async def test_agent_cannot_create_a_user(
 
     response = await client.post(
         "/users",
-        json={"username": "new_agent", "email": "new_agent@example.com", "password": "a-real-password", "role": "agent"},
+        json={
+            "username": "new_agent",
+            "email": "new_agent@example.com",
+            "password": "a-real-password",
+            "role": "agent",
+        },
         headers=auth_headers(agent),
     )
 
@@ -70,7 +80,12 @@ async def test_agent_cannot_create_a_user(
 async def test_unauthenticated_request_cannot_create_a_user(client: AsyncClient) -> None:
     response = await client.post(
         "/users",
-        json={"username": "new_agent", "email": "new_agent@example.com", "password": "a-real-password", "role": "agent"},
+        json={
+            "username": "new_agent",
+            "email": "new_agent@example.com",
+            "password": "a-real-password",
+            "role": "agent",
+        },
     )
 
     assert response.status_code == 401
@@ -180,7 +195,9 @@ async def test_create_user_requires_an_email(
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize("bad_email", ["not-an-email", "two@@example.com", "no-domain@", "a@localhost", "a b@example.com"])
+@pytest.mark.parametrize(
+    "bad_email", ["not-an-email", "two@@example.com", "no-domain@", "a@localhost", "a b@example.com"]
+)
 async def test_create_user_rejects_a_malformed_email(
     client: AsyncClient,
     make_user: Callable[..., Awaitable[User]],
@@ -230,7 +247,9 @@ async def test_admin_can_change_a_users_email_but_not_to_one_already_in_use(
     admin = await make_user(username="admin1", role=Role.ADMIN)
     agent = await make_user(username="agent1")
 
-    changed = await client.patch(f"/users/{agent.id}", json={"email": "agent1@new.example.com"}, headers=auth_headers(admin))
+    changed = await client.patch(
+        f"/users/{agent.id}", json={"email": "agent1@new.example.com"}, headers=auth_headers(admin)
+    )
     clash = await client.patch(f"/users/{agent.id}", json={"email": "admin1@example.com"}, headers=auth_headers(admin))
 
     assert changed.status_code == 200

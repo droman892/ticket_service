@@ -69,7 +69,13 @@ async def test_a_new_ticket_cannot_be_assigned_to_a_deactivated_agent(
 
     response = await client.post(
         "/tickets",
-        json={"ticket_id": "123456789", "customer": "Acme", "priority": "low", "hours": "1.0", "assigned_agent_id": gone.id},
+        json={
+            "ticket_id": "123456789",
+            "customer": "Acme",
+            "priority": "low",
+            "hours": "1.0",
+            "assigned_agent_id": gone.id,
+        },
         headers=auth_headers(admin),
     )
 

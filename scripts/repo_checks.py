@@ -52,6 +52,7 @@ ZERO_SHA = "0" * 40
 
 # --------------------------------------------------------------------------- findings
 
+
 @dataclass
 class Finding:
     where: str
@@ -70,6 +71,7 @@ def report(gate: str, findings: list[Finding]) -> bool:
 
 # --------------------------------------------------------------------------- git content
 
+
 @dataclass
 class Blob:
     path: str
@@ -85,9 +87,7 @@ class Blob:
 
 
 def git(*args: str, stdin: bytes | None = None) -> bytes:
-    return subprocess.run(
-        ["git", *args], cwd=ROOT, input=stdin, capture_output=True, check=True
-    ).stdout
+    return subprocess.run(["git", *args], cwd=ROOT, input=stdin, capture_output=True, check=True).stdout
 
 
 def read_blobs(entries: list[tuple[str, str]]) -> Iterator[Blob]:
@@ -100,7 +100,7 @@ def read_blobs(entries: list[tuple[str, str]]) -> Iterator[Blob]:
         header_end = out.index(b"\n", pos)
         size = int(out[pos:header_end].split()[2])
         start = header_end + 1
-        yield Blob(path, out[start:start + size])
+        yield Blob(path, out[start : start + size])
         pos = start + size + 1
 
 
@@ -164,32 +164,36 @@ def select_blobs(args: argparse.Namespace) -> list[Blob]:
 
 # Matched only as a whole word, because they are short enough to occur
 # inside ordinary words.
-_WORD_DIGESTS = frozenset({
-    "32e83e92d45d71f69dcf9d214688f0375542108631b45d344e5df2eb91c11566",
-    "487b91042c7cf27a19e23ea8699f5f354b1a0c3af9e418138dc6150d830f970d",
-    "de2187af3fb011708ca4ff6d21e4845236d6a6d25e7e90531b26a7923d16c73f",
-    "053ea4804ef1bb33d4a3d6fb024a614b6d257cebc2bc7cd915da9c9522f37ffc",
-    "c46a930815e01956b23cc75677837827d713d6042ca1f0b7f0d706cb70b4a405",
-    "5d72436256ada53828b51895a94bb8489e9f1ac4fe937a8024ef1594e7045ff6",
-    "57de4cf40144bdf7d00010f2f5557a7d642c2b9705309bfade167dd313e2ca93",
-})
+_WORD_DIGESTS = frozenset(
+    {
+        "32e83e92d45d71f69dcf9d214688f0375542108631b45d344e5df2eb91c11566",
+        "487b91042c7cf27a19e23ea8699f5f354b1a0c3af9e418138dc6150d830f970d",
+        "de2187af3fb011708ca4ff6d21e4845236d6a6d25e7e90531b26a7923d16c73f",
+        "053ea4804ef1bb33d4a3d6fb024a614b6d257cebc2bc7cd915da9c9522f37ffc",
+        "c46a930815e01956b23cc75677837827d713d6042ca1f0b7f0d706cb70b4a405",
+        "5d72436256ada53828b51895a94bb8489e9f1ac4fe937a8024ef1594e7045ff6",
+        "57de4cf40144bdf7d00010f2f5557a7d642c2b9705309bfade167dd313e2ca93",
+    }
+)
 
 # Matched anywhere inside a word (so identifiers such as fooBarTool are
 # caught too), as (length, digest).
-_SUBSTRING_DIGESTS = frozenset({
-    (6, "c857d09db23e6822e3600bc06ad8d58f92ed62bc8efd81c753f77048662cb97d"),
-    (9, "c70eca6b0f88f44d81a41311647e50fda1ac454ec04ffd442b0eb4743a993131"),
-    (6, "7d3194f79e645c42e4396dda38be04766810ec6a00d00aced3ffc2a0a1f1a9ef"),
-    (7, "60965168ce762e949600281ba6d01fee136e5b6e8257b1f216f9025ed324474c"),
-    (7, "3ea125d0bff386e6754b3782b300016fc79a9cf8f8669c0a5c3db64467ddb681"),
-})
+_SUBSTRING_DIGESTS = frozenset(
+    {
+        (6, "c857d09db23e6822e3600bc06ad8d58f92ed62bc8efd81c753f77048662cb97d"),
+        (9, "c70eca6b0f88f44d81a41311647e50fda1ac454ec04ffd442b0eb4743a993131"),
+        (6, "7d3194f79e645c42e4396dda38be04766810ec6a00d00aced3ffc2a0a1f1a9ef"),
+        (7, "60965168ce762e949600281ba6d01fee136e5b6e8257b1f216f9025ed324474c"),
+        (7, "3ea125d0bff386e6754b3782b300016fc79a9cf8f8669c0a5c3db64467ddb681"),
+    }
+)
 _SUBSTRING_LENGTHS = sorted({length for length, _ in _SUBSTRING_DIGESTS})
 
 # Not names, but just as unwanted: co-author trailers (this repository has
 # one author) and the robot emoji that generated-content footers use.
 _BLOCKED_PATTERNS = [
     (re.compile(r"(?im)^\s*co-authored-by\s*:"), "co-author trailer"),
-    (re.compile("\U0001F916"), "robot emoji"),
+    (re.compile("\U0001f916"), "robot emoji"),
 ]
 
 _TOKEN = re.compile(r"[a-z0-9]+")
@@ -205,7 +209,7 @@ def _token_blocked(token: str) -> bool:
     if cached is not None:
         return cached
     blocked = _digest(token) in _WORD_DIGESTS or any(
-        (length, _digest(token[i:i + length])) in _SUBSTRING_DIGESTS
+        (length, _digest(token[i : i + length])) in _SUBSTRING_DIGESTS
         for length in _SUBSTRING_LENGTHS
         for i in range(len(token) - length + 1)
     )
@@ -238,11 +242,7 @@ def scan_blobs_for_terms(blobs: Iterable[Blob]) -> list[Finding]:
         if reason:
             findings.append(Finding(blob.path, f"{reason} in the file path"))
         if not blob.is_binary:
-            findings += [
-                Finding(f"{blob.path}:{n}", r)
-                for n, line in blob.lines()
-                if (r := blocked_term_reason(line))
-            ]
+            findings += [Finding(f"{blob.path}:{n}", r) for n, line in blob.lines() if (r := blocked_term_reason(line))]
     return findings
 
 
@@ -373,11 +373,17 @@ def cmd_secrets(args: argparse.Namespace) -> bool:
 
 # --------------------------------------------------------------------------- tool-based gates
 
+
 def run_tool(gate: str, command: list[str], env: dict[str, str] | None = None) -> bool:
     """Run a command from the project root, showing its output only on failure."""
     proc = subprocess.run(
-        command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-        errors="replace", env=env,
+        command,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
     )
     if proc.returncode == 0:
         print(f"[ok]   {gate}")
@@ -408,13 +414,14 @@ def cmd_build(_: argparse.Namespace) -> bool:
         [sys.executable, "-m", "compileall", "-q", "src", "alembic", "scripts", "tests"],
     )
     ok &= run_tool("build: the app imports", [sys.executable, "-c", "import src.main"])
-    heads = subprocess.run(
-        [sys.executable, "-m", "alembic", "heads"], cwd=ROOT, capture_output=True, text=True
-    )
+    heads = subprocess.run([sys.executable, "-m", "alembic", "heads"], cwd=ROOT, capture_output=True, text=True)
     head_lines = [line for line in heads.stdout.splitlines() if line.strip()]
-    ok &= report("build: migrations have a single head", [] if heads.returncode == 0 and len(head_lines) == 1 else [
-        Finding("alembic heads", heads.stderr.strip() or f"{len(head_lines)} heads: {head_lines}")
-    ])
+    ok &= report(
+        "build: migrations have a single head",
+        []
+        if heads.returncode == 0 and len(head_lines) == 1
+        else [Finding("alembic heads", heads.stderr.strip() or f"{len(head_lines)} heads: {head_lines}")],
+    )
     return ok
 
 
@@ -454,17 +461,28 @@ def cmd_tests(_: argparse.Namespace) -> bool:
         with socket.create_connection((host, port), timeout=3):
             pass
     except OSError:
-        return report("tests (pytest)", [Finding(
-            f"{host}:{port}", "the test database is not reachable. Start it with: docker compose up -d db"
-        )])
+        return report(
+            "tests (pytest)",
+            [Finding(f"{host}:{port}", "the test database is not reachable. Start it with: docker compose up -d db")],
+        )
     # Coverage is measured during the run but judged afterwards, as its own
     # line. --cov-report= keeps the per-file table out of pytest's output,
     # so a test failure is not pushed off the end of what run_tool shows.
     # --cov-fail-under=0 stops pytest-cov failing the run itself, because
     # the floor is checked once, below.
-    ok = run_tool("tests (pytest)", [
-        sys.executable, "-m", "pytest", "-q", "--no-header", "--cov", "--cov-report=", "--cov-fail-under=0",
-    ])
+    ok = run_tool(
+        "tests (pytest)",
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--no-header",
+            "--cov",
+            "--cov-report=",
+            "--cov-fail-under=0",
+        ],
+    )
     if not ok:
         return False  # coverage of a failing run means nothing
     return _coverage_floor()
@@ -478,8 +496,12 @@ def _coverage_floor() -> bool:
     pyproject.toml. The per-file table (lines and branches not run) is
     shown only when the floor is not met. A pass shows just the total."""
     proc = subprocess.run(
-        [sys.executable, "-m", "coverage", "report"], cwd=ROOT, capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
+        [sys.executable, "-m", "coverage", "report"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     total = _COVERAGE_TOTAL.search(proc.stdout)
     if proc.returncode == 0:
@@ -543,9 +565,7 @@ def cmd_docs(_: argparse.Namespace) -> bool:
     # 2. Every route is documented.
     doc_text = {path: path.read_text(encoding="utf-8") for path in _doc_files()}
     documented = {
-        (method, _normalize_route(path))
-        for text in doc_text.values()
-        for method, path in _ROUTE.findall(text)
+        (method, _normalize_route(path)) for text in doc_text.values() for method, path in _ROUTE.findall(text)
     }
     for route in app.routes:
         methods = getattr(route, "methods", None)
@@ -554,9 +574,9 @@ def cmd_docs(_: argparse.Namespace) -> bool:
             continue
         for method in sorted(methods - {"HEAD", "OPTIONS"}):
             if (method, _normalize_route(path)) not in documented:
-                findings.append(Finding(
-                    "README.md / docs/requirements.md", f"`{method} {path}` is served but not documented"
-                ))
+                findings.append(
+                    Finding("README.md / docs/requirements.md", f"`{method} {path}` is served but not documented")
+                )
 
     # 3. Paths and ADRs the docs refer to exist.
     top = _top_level_dirs()
@@ -601,21 +621,44 @@ def notify(title: str, message: str, failed: bool = False) -> None:
     print("\a", end="", flush=True)  # terminal bell as a fallback
     try:
         if sys.platform == "win32":
-            env = {**os.environ, "NOTIFY_TITLE": title, "NOTIFY_MESSAGE": message,
-                   "NOTIFY_ICON": "Error" if failed else "Information"}
+            env = {
+                **os.environ,
+                "NOTIFY_TITLE": title,
+                "NOTIFY_MESSAGE": message,
+                "NOTIFY_ICON": "Error" if failed else "Information",
+            }
             subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-                 "-Command", _WINDOWS_TOAST],
-                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    _WINDOWS_TOAST,
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 # Detached so the hook can exit while the balloon stays up.
                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
             )
         elif sys.platform == "darwin":
             subprocess.Popen(
-                ["osascript", "-e", "on run argv", "-e",
-                 "display notification (item 2 of argv) with title (item 1 of argv)",
-                 "-e", "end run", title, message],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                [
+                    "osascript",
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 2 of argv) with title (item 1 of argv)",
+                    "-e",
+                    "end run",
+                    title,
+                    message,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
         elif shutil.which("notify-send"):
             subprocess.Popen(["notify-send", title, message], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -630,9 +673,16 @@ def cmd_notify(args: argparse.Namespace) -> bool:
 
 # --------------------------------------------------------------------------- hook entry points
 
+
 def _blob_args(**kwargs: object) -> argparse.Namespace:
-    defaults: dict[str, object] = {"staged": False, "worktree": False, "rev": None,
-                                   "message": None, "stdin": None, "history": None}
+    defaults: dict[str, object] = {
+        "staged": False,
+        "worktree": False,
+        "rev": None,
+        "message": None,
+        "stdin": None,
+        "history": None,
+    }
     return argparse.Namespace(**{**defaults, **kwargs})
 
 
@@ -644,14 +694,20 @@ def lint_blobs(blobs: Iterable[Blob]) -> list[Finding]:
         if not blob.path.endswith(".py"):
             continue
         proc = subprocess.run(
-            [sys.executable, "-m", "ruff", "check", "--output-format", "concise",
-             "--stdin-filename", blob.path, "-"],
-            cwd=ROOT, input=blob.data, capture_output=True, check=False,
+            [sys.executable, "-m", "ruff", "check", "--output-format", "concise", "--stdin-filename", blob.path, "-"],
+            cwd=ROOT,
+            input=blob.data,
+            capture_output=True,
+            check=False,
         )
         if proc.returncode != 0:
             for line in proc.stdout.decode("utf-8", "replace").splitlines():
-                if line.strip() and "fix" not in line.split(":", 1)[0] and "fix available" not in line \
-                        and not line.startswith(("Found ", "[*]", "No fixes")):
+                if (
+                    line.strip()
+                    and "fix" not in line.split(":", 1)[0]
+                    and "fix available" not in line
+                    and not line.startswith(("Found ", "[*]", "No fixes"))
+                ):
                     findings.append(Finding(blob.path, line.strip()))
     return findings
 
@@ -746,6 +802,7 @@ def cmd_hash_term(args: argparse.Namespace) -> bool:
 
 # --------------------------------------------------------------------------- CLI
 
+
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--staged", action="store_true", help="files as staged in the index")
@@ -780,8 +837,14 @@ def main(argv: list[str] | None = None) -> int:
     _add_source_options(p)
     p.set_defaults(func=cmd_secrets)
 
-    for name, func in (("lint", cmd_lint), ("typecheck", cmd_typecheck), ("build", cmd_build),
-                       ("docs", cmd_docs), ("audit", cmd_audit), ("tests", cmd_tests)):
+    for name, func in (
+        ("lint", cmd_lint),
+        ("typecheck", cmd_typecheck),
+        ("build", cmd_build),
+        ("docs", cmd_docs),
+        ("audit", cmd_audit),
+        ("tests", cmd_tests),
+    ):
         sub.add_parser(name).set_defaults(func=func)
 
     p = sub.add_parser("notify")

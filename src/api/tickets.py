@@ -183,9 +183,7 @@ async def update(
         raise validation_error("body", "assigned_agent_id", str(exc)) from None
 
 
-@router.post(
-    "/{ticket_id}/resolution", response_model=TicketResponse, responses=CONFLICT_RESPONSE
-)
+@router.post("/{ticket_id}/resolution", response_model=TicketResponse, responses=CONFLICT_RESPONSE)
 async def resolve(
     ticket_id: DbIdPath,
     body: ResolutionCreate,

@@ -20,6 +20,7 @@ def _normalize_email(value: str) -> str:
 # max_length=254 is the longest address SMTP can carry (RFC 5321).
 Email = Annotated[str, Field(max_length=254), AfterValidator(_normalize_email)]
 
+
 class UserCreate(RequestModel):
     username: RequiredText = Field(max_length=50)
     email: Email

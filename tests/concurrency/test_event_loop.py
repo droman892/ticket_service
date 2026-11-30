@@ -47,9 +47,7 @@ async def test_a_login_does_not_block_other_requests_while_it_hashes(
     await make_committed_user(username="agent1", password="password123")
     await live_client.get("/openapi.json")  # build the cached schema first
 
-    login = asyncio.create_task(
-        live_client.post("/auth/login", json={"username": "agent1", "password": "password123"})
-    )
+    login = asyncio.create_task(live_client.post("/auth/login", json={"username": "agent1", "password": "password123"}))
     stall = await _longest_stall(live_client, login)
 
     assert (await login).status_code == 200

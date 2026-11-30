@@ -67,9 +67,7 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
         or len(reader.fieldnames) != len(REQUIRED_COLUMNS)
         or set(reader.fieldnames) != REQUIRED_COLUMNS
     ):
-        raise MalformedCsvError(
-            f"CSV header must be exactly: {', '.join(sorted(REQUIRED_COLUMNS))}"
-        )
+        raise MalformedCsvError(f"CSV header must be exactly: {', '.join(sorted(REQUIRED_COLUMNS))}")
 
     rows = list(reader)
 
@@ -126,9 +124,7 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
                 raise ImportConflictError() from exc
 
     errors = sorted(errors + row_errors, key=lambda e: e.row_number)
-    return ImportResult(
-        total=len(rows), inserted=len(to_insert), updated=updated, skipped=len(errors), errors=errors
-    )
+    return ImportResult(total=len(rows), inserted=len(to_insert), updated=updated, skipped=len(errors), errors=errors)
 
 
 async def _apply_rows(

@@ -80,10 +80,7 @@ async def _seed(url: str, rows: int, agents: int) -> list[int]:
         password_hash = hash_password("benchmark-password")
         await connection.copy_records_to_table(
             "users",
-            records=[
-                (f"agent{n}", f"agent{n}@example.com", password_hash, "agent")
-                for n in range(agents)
-            ]
+            records=[(f"agent{n}", f"agent{n}@example.com", password_hash, "agent") for n in range(agents)]
             + [("admin", "admin@example.com", password_hash, "admin")],
             columns=["username", "email", "password_hash", "role"],
         )

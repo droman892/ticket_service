@@ -120,9 +120,7 @@ async def test_invalid_ticket_id_format_fails_422(
 ) -> None:
     agent = await make_user(username="agent1", role=Role.AGENT)
 
-    response = await client.post(
-        "/tickets", json={**VALID_PAYLOAD, "ticket_id": "12345"}, headers=auth_headers(agent)
-    )
+    response = await client.post("/tickets", json={**VALID_PAYLOAD, "ticket_id": "12345"}, headers=auth_headers(agent))
 
     assert response.status_code == 422
 
@@ -217,9 +215,7 @@ async def test_agent_cannot_reassign_even_their_own_ticket(
         await client.post("/tickets", json={**VALID_PAYLOAD, "assigned_agent_id": agent.id}, headers=headers)
     ).json()
 
-    response = await client.patch(
-        f"/tickets/{created['id']}", json={"assigned_agent_id": other.id}, headers=headers
-    )
+    response = await client.patch(f"/tickets/{created['id']}", json={"assigned_agent_id": other.id}, headers=headers)
 
     assert response.status_code == 403
 
@@ -289,9 +285,7 @@ async def test_a_ticket_can_walk_the_whole_lifecycle_and_close(
     # The three working statuses may come in any order, and repeat.
     await _walk(client, created["id"], headers, "open", "on_hold", "in_progress", "awaiting_customer", "on_hold")
     await _walk(client, created["id"], headers, "resolved")
-    response = await client.post(
-        f"/tickets/{created['id']}/resolution", json={"decision": "accepted"}, headers=headers
-    )
+    response = await client.post(f"/tickets/{created['id']}/resolution", json={"decision": "accepted"}, headers=headers)
 
     assert response.status_code == 200
     assert response.json()["status"] == "closed"
@@ -340,9 +334,7 @@ async def test_resending_the_current_status_is_allowed(
     created = await _create_assigned(client, agent, headers)
     await _walk(client, created["id"], headers, "open")
 
-    response = await client.patch(
-        f"/tickets/{created['id']}", json={"status": "open", "hours": 3.0}, headers=headers
-    )
+    response = await client.patch(f"/tickets/{created['id']}", json={"status": "open", "hours": 3.0}, headers=headers)
 
     assert response.status_code == 200
     assert response.json()["hours"] == "3.0"

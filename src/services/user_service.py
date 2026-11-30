@@ -86,8 +86,10 @@ async def _ensure_an_admin_remains(session: AsyncSession, user: User, data: User
     # committed state, which cannot change until this transaction ends.
     await session.refresh(user, with_for_update=True)
 
-    removes_admin = user.role is Role.ADMIN and user.is_active and (
-        (data.role is not None and data.role is not Role.ADMIN) or data.is_active is False
+    removes_admin = (
+        user.role is Role.ADMIN
+        and user.is_active
+        and ((data.role is not None and data.role is not Role.ADMIN) or data.is_active is False)
     )
     if removes_admin and not [admin_id for admin_id in admin_ids if admin_id != user.id]:
         raise LastAdminError()
