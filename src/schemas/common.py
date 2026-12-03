@@ -42,6 +42,13 @@ def _reject_nul_anywhere(value: Any) -> Any:
         for key, item in value.items():
             _reject_nul_anywhere(key)
             _reject_nul_anywhere(item)
+    elif isinstance(value, BaseModel):
+        # A nested model is checked here whatever its base class, because a
+        # rule that nested models must subclass RequestModel is one a new
+        # schema can forget, and forgetting it would let NUL through
+        # silently. Iterating a model yields its fields and any extras.
+        for _, item in value:
+            _reject_nul_anywhere(item)
     return value
 
 
