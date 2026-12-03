@@ -1,10 +1,14 @@
+import asyncio
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
 
+import asyncpg
 import pytest
 import pytest_asyncio
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from alembic import command
@@ -36,13 +40,97 @@ def fast_password_hashing() -> Iterator[None]:
     security.BCRYPT_ROUNDS = original
 
 
+# Any fixed bigint works as long as nothing else on the test database takes
+# an advisory lock with the same key. This one is "tkt_test" read as ASCII
+# bytes, which keeps it recognisable in pg_locks (objid holds the low 32 bits).
+TEST_DB_LOCK_KEY = 0x746B745F74657374
+# Long enough for another full suite run to finish, short enough that a
+# leftover process holding the lock produces an error instead of a hang.
+TEST_DB_LOCK_TIMEOUT_SECONDS = 300.0
+TEST_DB_LOCK_POLL_SECONDS = 1.5
+
+
+async def _try_lock(connection: asyncpg.Connection) -> bool:
+    return bool(await connection.fetchval("SELECT pg_try_advisory_lock($1)", TEST_DB_LOCK_KEY))
+
+
+async def _close(connection: asyncpg.Connection, *, unlock: bool) -> None:
+    try:
+        if unlock:
+            await connection.execute("SELECT pg_advisory_unlock($1)", TEST_DB_LOCK_KEY)
+    finally:
+        await connection.close()
+
+
+def _announce(config: pytest.Config, message: str) -> None:
+    """Show a line live during fixture setup. pytest captures at the file
+    descriptor level by default, so even sys.__stderr__ ends up in the
+    captured output and appears only if a test fails."""
+    capture = config.pluginmanager.get_plugin("capturemanager")
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if capture is None or reporter is None:
+        return
+    with capture.global_and_fixture_disabled():
+        reporter.write_line(message)
+
+
 @pytest.fixture(scope="session", autouse=True)
-def apply_migrations() -> None:
+def test_db_lock(pytestconfig: pytest.Config) -> Iterator[None]:
+    """Hold a PostgreSQL advisory lock on the test database for the whole
+    session, so two pytest runs can't share it. Without this, the second
+    run's apply_migrations upgrade and the first run's downgrade drop each
+    other's tables mid-run.
+
+    The lock belongs to one dedicated asyncpg connection that sits idle on a
+    private event loop for the session. A session-scoped async fixture would
+    tie the connection to one pytest-asyncio loop, and every test here runs
+    on its own function-scoped loop. The private loop is never set as the
+    current loop and never runs between calls, so Alembic's asyncio.run in
+    apply_migrations and the test loops don't see it.
+
+    If that connection dies mid-session (server restart, network drop),
+    PostgreSQL releases the lock with it and another run could start. That
+    is accepted, because this guards against accidental overlap, not a
+    hostile second run.
+    """
+    url = make_url(get_settings().test_database_url).set(drivername="postgresql")
+    loop = asyncio.new_event_loop()
+    try:
+        connection = loop.run_until_complete(asyncpg.connect(url.render_as_string(hide_password=False)))
+        locked = False
+        try:
+            deadline = time.monotonic() + TEST_DB_LOCK_TIMEOUT_SECONDS
+            announced = False
+            while not (locked := loop.run_until_complete(_try_lock(connection))):
+                if time.monotonic() >= deadline:
+                    pytest.fail(
+                        f"Another test run still holds the test database lock (advisory lock key "
+                        f"{TEST_DB_LOCK_KEY}) after {TEST_DB_LOCK_TIMEOUT_SECONDS:.0f} s. Let it finish, or "
+                        f"stop the stale pytest process, then run the tests again.",
+                        pytrace=False,
+                    )
+                if not announced:
+                    _announce(pytestconfig, "waiting for another test run to release the test database")
+                    announced = True
+                time.sleep(TEST_DB_LOCK_POLL_SECONDS)
+            yield
+        finally:
+            loop.run_until_complete(_close(connection, unlock=locked))
+    finally:
+        loop.close()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def apply_migrations(test_db_lock: None) -> Iterator[None]:
     """Run real Alembic migrations against the test DB once per test session.
 
     This proves the migration files themselves are correct (not just the
     current model definitions), matching FR/Phase 1's "migration applies
     cleanly" requirement.
+
+    It depends on test_db_lock so the lock is taken before the upgrade and
+    released only after the downgrade, because pytest tears a fixture down
+    before the fixtures it depends on.
     """
     settings = get_settings()
     config = _alembic_config(settings.test_database_url)
