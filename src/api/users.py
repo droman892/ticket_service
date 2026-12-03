@@ -23,8 +23,8 @@ router = APIRouter(prefix="/users", tags=["users"], dependencies=[Depends(requir
 def _conflict(exc: DuplicateUserError, body: BaseModel) -> ConflictError:
     # Names the clashing field and echoes the caller's own value, but never
     # identifies the existing account (no existing_id), even to an admin.
-    value = getattr(body, exc.field, None) if exc.field else None
-    if exc.field is None or value is None:
+    value = getattr(body, exc.field, None)
+    if value is None:
         return ConflictError("Username or email already exists", [])
     return ConflictError(f"{exc.field} already exists", [FieldConflict(field=exc.field, value=str(value))])
 

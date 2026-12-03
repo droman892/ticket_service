@@ -1,6 +1,7 @@
 from collections.abc import Awaitable, Callable
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import verify_password
@@ -91,6 +92,31 @@ async def test_update_user_rejects_an_email_already_in_use(
 
     with pytest.raises(DuplicateUserError):
         await update_user(db_session, other, UserUpdate(email="taken@example.com"))
+
+
+async def test_create_user_lets_a_violation_of_another_constraint_propagate(db_session: AsyncSession) -> None:
+    # Only the username and email unique indexes mean "already exists".
+    # UserCreate requires every column, so no request reaches this path.
+    # model_construct skips that validation to stand in for a constraint
+    # the schema doesn't mirror, which must not come back as a 409.
+    data = UserCreate.model_construct(username=None, email="agent1@example.com", password="pw", role=Role.AGENT)
+
+    with pytest.raises(IntegrityError, match="username"):
+        await create_user(db_session, data)
+
+
+async def test_update_user_lets_a_violation_of_another_constraint_propagate(
+    db_session: AsyncSession, make_user: Callable[..., Awaitable[User]]
+) -> None:
+    # UserUpdate can't null a column, so a pending change made elsewhere in
+    # the same session stands in for a non-unique violation at the flush.
+    # An email change takes no admin locks, so nothing flushes before
+    # update_user's own flush.
+    user = await make_user(username="agent1")
+    user.username = None  # type: ignore[assignment]
+
+    with pytest.raises(IntegrityError, match="username"):
+        await update_user(db_session, user, UserUpdate(email="new@example.com"))
 
 
 async def test_every_password_change_increments_the_token_version(

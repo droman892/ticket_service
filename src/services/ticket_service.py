@@ -2,8 +2,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Role, Ticket, TicketResolution, User
+from ..models.ticket import TICKET_ID_UNIQUE_INDEX
 from ..repositories import ticket_repository, user_repository
 from ..schemas.ticket import ResolutionCreate, TicketCreate, TicketUpdate
+from .db_errors import constraint_name
 from .ticket_lifecycle import (
     check_assignment,
     check_status_change,
@@ -48,6 +50,11 @@ async def create_ticket(session: AsyncSession, data: TicketCreate) -> Ticket:
         await session.flush()
     except IntegrityError as exc:
         await session.rollback()
+        # Only the ticket_id unique index means "already exists". Any other
+        # constraint is a bug or a rule the schema doesn't mirror, and a 409
+        # for it would send the caller looking for a ticket that isn't there.
+        if constraint_name(exc) != TICKET_ID_UNIQUE_INDEX:
+            raise
         # Looked up after the failed insert, not before: the unique
         # constraint stays the real guard, and this query only enriches
         # the error for the caller.

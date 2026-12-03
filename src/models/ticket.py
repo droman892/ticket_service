@@ -28,6 +28,13 @@ class Status(str, enum.Enum):
     CLOSED = "closed"
 
 
+# The name PostgreSQL reports when an insert repeats a ticket_id, from the
+# unique index that ticket_id's index=True, unique=True creates. Services
+# use it to tell "already exists" from other violations, and
+# tests/services/test_db_errors.py fails if the real index name drifts.
+TICKET_ID_UNIQUE_INDEX = "ix_tickets_ticket_id"
+
+
 class Ticket(Base):
     __tablename__ = "tickets"
     __table_args__ = (

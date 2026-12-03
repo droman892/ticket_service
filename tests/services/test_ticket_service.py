@@ -3,6 +3,7 @@ from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models import Priority, Role, Status, TicketResolution, User
@@ -32,6 +33,18 @@ async def test_create_ticket_rejects_a_duplicate_ticket_id(db_session: AsyncSess
 
     with pytest.raises(DuplicateTicketIdError):
         await create_ticket(db_session, VALID_CREATE)
+
+
+async def test_create_ticket_lets_a_violation_of_another_constraint_propagate(db_session: AsyncSession) -> None:
+    # Only a clash on the ticket_id unique index means "already exists".
+    # TicketCreate mirrors every other constraint, so no request reaches
+    # this path today. model_construct skips that validation to stand in
+    # for a constraint the schema doesn't mirror, which must surface as an
+    # error, not as a misleading 409.
+    data = TicketCreate.model_construct(**{**dict(VALID_CREATE), "hours": Decimal("100")})
+
+    with pytest.raises(IntegrityError, match="ck_tickets_hours_range"):
+        await create_ticket(db_session, data)
 
 
 async def test_create_ticket_can_assign_to_a_real_agent(

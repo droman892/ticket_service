@@ -6,9 +6,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Status, Ticket
+from ..models.ticket import TICKET_ID_UNIQUE_INDEX
 from ..repositories import ticket_repository
 from ..schemas.ticket import TicketImportRow
 from ..schemas.ticket_import import ImportMode, ImportResult, ImportRowError
+from .db_errors import constraint_name
 from .ticket_lifecycle import LifecycleError, check_status_change, ensure_editable
 
 REQUIRED_COLUMNS = {"ticket_id", "customer", "priority", "status", "hours"}
@@ -28,13 +30,10 @@ class ImportConflictError(Exception):
 # clash on the retry means yet another concurrent insert, so a few
 # attempts settle any realistic overlap.
 _IMPORT_ATTEMPTS = 3
-_TICKET_ID_CONSTRAINT = "ix_tickets_ticket_id"
 
 
 def _is_ticket_id_clash(exc: IntegrityError) -> bool:
-    # Same driver detail as user_service._conflicting_field: asyncpg's
-    # UniqueViolationError names the constraint.
-    return getattr(exc.orig.__cause__, "constraint_name", None) == _TICKET_ID_CONSTRAINT if exc.orig else False
+    return constraint_name(exc) == TICKET_ID_UNIQUE_INDEX
 
 
 def _summarize_validation_error(exc: ValidationError) -> str:

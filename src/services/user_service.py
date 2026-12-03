@@ -5,13 +5,14 @@ from ..core.security import hash_password_async, verify_password_async
 from ..models import Role, User
 from ..repositories import user_repository
 from ..schemas.user import UserCreate, UserUpdate
+from .db_errors import constraint_name
 
 
 class DuplicateUserError(Exception):
     """Username or email already belongs to another account. `field` is
-    "username", "email", or None if the clashing constraint is unknown."""
+    "username" or "email"."""
 
-    def __init__(self, field: str | None) -> None:
+    def __init__(self, field: str) -> None:
         self.field = field
 
 
@@ -19,11 +20,10 @@ _FIELD_BY_CONSTRAINT = {"ix_users_username": "username", "ix_users_email": "emai
 
 
 def _conflicting_field(exc: IntegrityError) -> str | None:
-    # asyncpg's UniqueViolationError (the driver error SQLAlchemy wraps)
-    # names the violated constraint. Reaching into it is driver-specific,
-    # so anything unexpected degrades to "unknown field", never a crash.
-    constraint = getattr(exc.orig.__cause__, "constraint_name", None) if exc.orig else None
-    return _FIELD_BY_CONSTRAINT.get(constraint) if isinstance(constraint, str) else None
+    """The field whose unique index the write hit, or None for any other
+    violation (or an unreported constraint), which isn't a duplicate."""
+    constraint = constraint_name(exc)
+    return _FIELD_BY_CONSTRAINT.get(constraint) if constraint is not None else None
 
 
 class IncorrectPasswordError(Exception):
@@ -63,7 +63,10 @@ async def create_user(session: AsyncSession, data: UserCreate) -> User:
         await session.flush()
     except IntegrityError as exc:
         await session.rollback()
-        raise DuplicateUserError(_conflicting_field(exc)) from exc
+        # Any other violation is a bug, and a 409 would hide it.
+        if (field := _conflicting_field(exc)) is None:
+            raise
+        raise DuplicateUserError(field) from exc
 
     await session.commit()
     await session.refresh(user)
@@ -112,7 +115,9 @@ async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> Us
         await session.flush()
     except IntegrityError as exc:
         await session.rollback()
-        raise DuplicateUserError(_conflicting_field(exc)) from exc
+        if (field := _conflicting_field(exc)) is None:
+            raise
+        raise DuplicateUserError(field) from exc
 
     await session.commit()
     await session.refresh(user)
