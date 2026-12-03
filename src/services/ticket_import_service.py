@@ -107,6 +107,12 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
         # here (a DB error, not a row-validation failure — those were already
         # filtered out above), everything rolls back together rather than
         # leaving a partial import (NFR: reliability/error handling).
+        # Each insert locks its ticket_id index entry until commit. In file
+        # order, two imports of the same new ids in different orders could
+        # each hold the id the other needs next and deadlock. In ticket_id
+        # order the later import just waits, then hits the unique
+        # constraint, which the retry below handles.
+        to_insert.sort(key=lambda ticket: ticket.ticket_id)
         session.add_all(to_insert)
         try:
             await session.commit()
