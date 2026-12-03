@@ -199,22 +199,28 @@ async def test_health_answers_on_time_when_the_database_stops_responding_mid_con
     engine = sessions_on(make_url(get_settings().test_database_url).set(host="127.0.0.1", port=port))
     warm = await asyncio.gather(*(client.get("/health") for _ in range(3)))
     assert [r.status_code for r in warm] == [200, 200, 200]
-    monkeypatch.setattr(health, "HEALTH_CHECK_TIMEOUT_SECONDS", 0.2)
     proxy.freeze()
 
-    try:
-        # Several monitors polling at once, then one more poll after them.
-        started = time.monotonic()
-        overlapping = await asyncio.wait_for(asyncio.gather(*(client.get("/health") for _ in range(3))), timeout=3)
-        follow_up = await asyncio.wait_for(client.get("/health"), timeout=3)
-        elapsed = time.monotonic() - started
-        # Still frozen: every timed-out probe has let go of its connection.
-        if health._unwinding:
-            await asyncio.wait(set(health._unwinding), timeout=2)
-        unwinding_while_frozen = len(health._unwinding)
-        checked_out_while_frozen = engine.pool.checkedout()  # type: ignore[attr-defined]
-    finally:
-        proxy.thaw()
+    # The short timeout covers only the frozen phase, where no probe can
+    # finish however long it waits, so every one of them times out whatever
+    # the machine's speed. The recovery check below runs with the real
+    # timeout, because every pooled connection was aborted and it has to
+    # open a new one through the proxy, which can take most of 0.2 s.
+    with monkeypatch.context() as frozen_phase:
+        frozen_phase.setattr(health, "HEALTH_CHECK_TIMEOUT_SECONDS", 0.2)
+        try:
+            # Several monitors polling at once, then one more poll after them.
+            started = time.monotonic()
+            overlapping = await asyncio.wait_for(asyncio.gather(*(client.get("/health") for _ in range(3))), timeout=3)
+            follow_up = await asyncio.wait_for(client.get("/health"), timeout=3)
+            elapsed = time.monotonic() - started
+            # Still frozen. Every timed-out probe has let go of its connection.
+            if health._unwinding:
+                await asyncio.wait(set(health._unwinding), timeout=2)
+            unwinding_while_frozen = len(health._unwinding)
+            checked_out_while_frozen = engine.pool.checkedout()  # type: ignore[attr-defined]
+        finally:
+            proxy.thaw()
 
     for response in [*overlapping, follow_up]:
         assert response.status_code == 503
