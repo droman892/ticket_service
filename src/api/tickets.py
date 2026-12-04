@@ -29,6 +29,7 @@ from ..services.ticket_service import (
     record_resolution,
     update_ticket,
 )
+from .body_limit import body_limit
 from .deps import get_current_user, require_role
 from .errors import CONFLICT_RESPONSE, ConflictError, validation_error
 
@@ -36,6 +37,10 @@ router = APIRouter(prefix="/tickets", tags=["tickets"])
 
 MAX_IMPORT_FILE_SIZE = 5 * 1024 * 1024  # 5 MB (requirements.md FR13)
 IMPORT_SIZE_ERROR = "File exceeds the 5 MB limit"
+# Room for the multipart boundaries and part headers around the file, so a
+# file of exactly the limit is not refused by its framing. The route still
+# enforces the exact limit on the file itself.
+_MULTIPART_OVERHEAD = 64 * 1024
 
 # requirements.md FR12.
 MAX_PAGE_SIZE = 100
@@ -80,6 +85,7 @@ async def create(
 
 
 @router.post("/import", response_model=ImportResult, responses=CONFLICT_RESPONSE)
+@body_limit(MAX_IMPORT_FILE_SIZE + _MULTIPART_OVERHEAD, IMPORT_SIZE_ERROR)
 async def import_csv(
     file: UploadFile = File(...),
     mode: ImportMode = Query(default="create"),
@@ -88,8 +94,8 @@ async def import_csv(
 ) -> ImportResult:
     # By the time this runs, the multipart parser has already received the
     # whole body, so this check alone would not stop a huge upload. The
-    # server-side cap is UploadSizeLimit (src/api/upload_limit.py), which
-    # refuses an oversized request body before it is read. This check is
+    # server-side cap is the @body_limit above, which BodySizeLimit
+    # (src/api/body_limit.py) enforces before the body is read. This check is
     # the exact limit on the file itself, without the multipart framing.
     content = await file.read(MAX_IMPORT_FILE_SIZE + 1)
     if len(content) > MAX_IMPORT_FILE_SIZE:

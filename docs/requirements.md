@@ -16,6 +16,7 @@ Status: locked. The implementation follows this specification. Revised 2026-11-1
 - Once a ticket is `closed`, it is 100% immutable — no field, including `assigned_agent_id`, can change again, for anyone, including admins.
 - Bearer tokens expire after a fixed 60-minute TTL; there is no refresh-token flow in v1 — re-login on expiry.
 - CSV import file size cap is 5 MB.
+- Every other request body is capped at 1 MB, before authentication. A larger body fails `413` and the connection is closed, so no route can be made to read an arbitrarily large body.
 - Users (agents and admins) can never be deleted, only deactivated/reactivated — no delete endpoint exists for users in v1.
 - A deactivated agent's tickets stay assigned to them (frozen, not auto-reassigned) until an admin manually reassigns them.
 
