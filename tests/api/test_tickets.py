@@ -462,3 +462,56 @@ async def test_agent_cannot_decide_on_another_agents_ticket(
     )
 
     assert response.status_code == 403
+
+
+async def test_reassigning_to_anyone_but_an_active_agent_fails_422_and_changes_nothing(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", role=Role.AGENT)
+    inactive = await make_user(username="gone", role=Role.AGENT, is_active=False)
+    created = (
+        await client.post(
+            "/tickets", json={**VALID_PAYLOAD, "assigned_agent_id": agent.id}, headers=auth_headers(admin)
+        )
+    ).json()
+
+    for target in (inactive.id, admin.id, 2_000_000_000):
+        response = await client.patch(
+            f"/tickets/{created['id']}",
+            json={"assigned_agent_id": target, "customer": "Changed"},
+            headers=auth_headers(admin),
+        )
+
+        assert response.status_code == 422
+        assert response.json() == {
+            "detail": "Request validation failed",
+            "errors": [
+                {
+                    "field": "assigned_agent_id",
+                    "location": "body",
+                    "message": f"assigned_agent_id {target} does not reference an active agent",
+                }
+            ],
+        }
+
+    stored = (await client.get(f"/tickets/{created['id']}", headers=auth_headers(admin))).json()
+    assert (stored["assigned_agent_id"], stored["customer"]) == (agent.id, "Acme")
+
+
+async def test_patch_changes_customer_and_priority_and_leaves_omitted_fields_alone(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    created = (await client.post("/tickets", json=VALID_PAYLOAD, headers=auth_headers(admin))).json()
+
+    response = await client.patch(
+        f"/tickets/{created['id']}", json={"customer": "Globex", "priority": "high"}, headers=auth_headers(admin)
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["customer"], body["priority"]) == ("Globex", "high")
+    assert (body["status"], body["hours"], body["ticket_id"]) == ("new", created["hours"], "123456789")
+    stored = (await client.get(f"/tickets/{created['id']}", headers=auth_headers(admin))).json()
+    assert (stored["customer"], stored["priority"]) == ("Globex", "high")

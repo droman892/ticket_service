@@ -1,11 +1,17 @@
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.deps import get_email_sender
+from src.config import get_settings
+from src.core import email
+from src.main import app
 from src.models import PasswordResetToken, Role, User
 from tests.conftest import SentEmail
 
@@ -133,6 +139,39 @@ async def test_reset_request_looks_identical_whether_or_not_the_account_exists(
     assert known.status_code == unknown.status_code == deactivated.status_code == 202
     assert known.json() == unknown.json() == deactivated.json()
     assert [email.to for email in outbox] == ["agent1@example.com"]
+
+
+async def test_an_smtp_failure_does_not_change_the_reset_response_or_reach_the_client(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The app's real sender this time (the outbox override is removed), with
+    # a mail server that refuses every connection. A failure that raised, or
+    # that ran before the response, would turn the known address into a 500
+    # and reveal that it exists.
+    attempts: list[str] = []
+
+    def refuse(host: str, port: int, timeout: float) -> None:
+        attempts.append(host)
+        raise ConnectionRefusedError("connection refused")
+
+    monkeypatch.setattr(email.smtplib, "SMTP", refuse)
+    app.dependency_overrides.pop(get_email_sender)
+    await make_user(username="agent1", email="agent1@example.com")
+
+    with caplog.at_level(logging.ERROR, logger=email.__name__):
+        known = await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+        unknown = await client.post("/auth/password-reset/request", json={"email": "nobody@example.com"})
+
+    assert known.status_code == unknown.status_code == 202
+    assert known.json() == unknown.json()
+    assert attempts == [get_settings().smtp_host]
+    assert [record.getMessage() for record in caplog.records] == [
+        "Failed to send email 'Your Ticket Service password reset code' to agent1@example.com"
+    ]
+    assert "Reset code" not in caplog.text
 
 
 async def test_reset_code_is_stored_hashed_not_in_plaintext(

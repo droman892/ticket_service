@@ -1,11 +1,15 @@
 from collections.abc import AsyncIterator, Awaitable, Callable
+from decimal import Decimal
 from typing import Any
 
+import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.main import app
-from src.models import Role, User
+from src.models import Priority, Role, Status, Ticket, User
+from src.services import ticket_import_service
 
 HEADER = "ticket_id,customer,priority,status,hours\n"
 
@@ -358,3 +362,41 @@ async def test_an_unknown_mode_fails_422(
 
     assert response.status_code == 422
     assert response.json()["errors"][0]["field"] == "mode"
+
+
+async def test_an_import_that_keeps_meeting_concurrent_inserts_answers_409_and_imports_nothing(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Each attempt meets a ticket_id that "another request" inserted just
+    # after the existence check (a row added to the same transaction, which
+    # the retry's rollback removes again). The admin must learn that
+    # nothing was written and that a retry is safe, not get a 500.
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    await db_session.commit()
+    real_apply_rows = ticket_import_service._apply_rows
+
+    async def apply_rows_then_clash(session: AsyncSession, *args: Any) -> Any:
+        result = await real_apply_rows(session, *args)
+        session.add(
+            Ticket(ticket_id="111111111", customer="Other", priority=Priority.LOW, status=Status.NEW, hours=Decimal(1))
+        )
+        return result
+
+    monkeypatch.setattr(ticket_import_service, "_apply_rows", apply_rows_then_clash)
+
+    response = await client.post(
+        "/tickets/import",
+        files=_csv_file("111111111,Acme,low,new,1.5", "222222222,Globex,high,new,4.0"),
+        headers=auth_headers(admin),
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Other requests created tickets from this file during the import. Nothing was imported, so retry it.",
+        "errors": [],
+    }
+    assert (await db_session.scalars(select(Ticket.ticket_id))).all() == []

@@ -1,9 +1,10 @@
 from collections.abc import AsyncIterator, Awaitable, Callable
 
+import pytest
 from httpx import AsyncClient
 from starlette.types import Message, Receive, Scope, Send
 
-from src.api.body_limit import BodyLimit, BodySizeLimit
+from src.api.body_limit import BodyLimit, BodySizeLimit, _BodyTooLarge
 from src.models import Role, User
 
 ONE_MB = 1024 * 1024
@@ -335,3 +336,110 @@ async def test_a_normal_request_keeps_the_connection_open(client: AsyncClient) -
 
     assert response.status_code == 404
     assert "connection" not in response.headers
+
+
+# Paths outside a normal body read.
+
+
+async def test_a_scope_that_is_not_http_reaches_the_app_with_the_original_receive_and_send() -> None:
+    # Lifespan and websocket messages carry no request body, so nothing in
+    # them may be counted against a limit or held back.
+    seen: list[tuple[str, Receive, Send]] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        seen.append((scope["type"], receive, send))
+
+    async def receive() -> Message:
+        return {"type": "lifespan.startup"}
+
+    await BodySizeLimit(app, default=SMALL)({"type": "lifespan"}, receive, _discard)
+
+    assert seen == [("lifespan", receive, _discard)]
+
+
+async def test_a_client_disconnect_is_passed_to_the_app_and_does_not_count_as_body() -> None:
+    received: list[Message] = []
+    sent: list[Message] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        while True:
+            message = await receive()
+            received.append(message)
+            if message["type"] == "http.disconnect":
+                break
+        await _answer_without_reading(scope, receive, send)
+
+    messages: list[Message] = [
+        {"type": "http.request", "body": b"x" * 8, "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+
+    async def receive() -> Message:
+        return messages.pop(0)
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await BodySizeLimit(app, default=SMALL)(_scope(content_length=10), receive, send)
+
+    assert [message["type"] for message in received] == ["http.request", "http.disconnect"]
+    # No 413, and the body never finished, so the connection is still closed.
+    assert sent[0]["status"] == 200
+    assert (b"connection", b"close") in sent[0]["headers"]
+
+
+async def test_an_error_the_middleware_did_not_cause_propagates_and_nothing_is_sent() -> None:
+    # Absorbing it would turn an app crash into a silent empty response
+    # instead of the server's 500 and a logged traceback.
+    sent: list[Message] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        raise RuntimeError("app bug")
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    with pytest.raises(RuntimeError, match="app bug"):
+        await BodySizeLimit(app, default=SMALL)(_scope(content_length=4), _chunked_receive([b"x" * 4], []), send)
+
+    assert sent == []
+
+
+async def test_an_error_after_the_response_started_propagates_even_once_the_limit_was_passed() -> None:
+    # The status line is already out, so a 413 can no longer replace it.
+    # Swallowing the error would leave the client with a truncated response
+    # and no trace of why on the server.
+    sent: list[Message] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        while (await receive()).get("more_body"):
+            pass
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    middleware = BodySizeLimit(app, default=SMALL)
+    with pytest.raises(_BodyTooLarge):
+        await middleware(_scope(), _chunked_receive([b"x" * 8, b"x" * 8], []), send)
+
+    assert [message.get("status") for message in sent] == [200]
+
+
+async def test_a_malformed_content_length_falls_back_to_counting_the_bytes_read() -> None:
+    # A real server refuses such a request before the app sees it. If one
+    # got through, the declared length is ignored rather than trusted, and
+    # the bytes actually read still enforce the limit.
+    reads: list[int] = []
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope = _headers_scope([(b"content-length", b"not-a-number")])
+    receive = _chunked_receive([b"x" * 8, b"x" * 8, b"x" * 8], reads)
+    await BodySizeLimit(_keep_reading, default=SMALL)(scope, receive, send)
+
+    assert len(reads) == 2
+    assert sent[0]["status"] == 413

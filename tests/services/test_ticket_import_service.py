@@ -1,7 +1,15 @@
+from collections.abc import Callable
+from decimal import Decimal
+from typing import Any
+
 import pytest
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.services.ticket_import_service import MalformedCsvError, import_tickets_csv
+from src.models import Priority, Role, Status, Ticket, User
+from src.services import ticket_import_service
+from src.services.ticket_import_service import ImportConflictError, MalformedCsvError, import_tickets_csv
 
 HEADER = "ticket_id,customer,priority,status,hours\n"
 
@@ -109,3 +117,66 @@ async def test_row_number_counts_records_so_a_multi_line_value_does_not_shift_it
     # The first record spans two physical lines but is still spreadsheet
     # row 2, so the bad record is row 3 (not line 4 of the file).
     assert result.errors[0].row_number == 3
+
+
+# The two tests below make the insert fail at commit the way a concurrent
+# request would, by adding a conflicting row to the same transaction just
+# after the existence check. The rollback before each retry removes that
+# row too, so every attempt meets a fresh clash.
+
+
+def _clash_after_each_check(
+    monkeypatch: pytest.MonkeyPatch, make_conflict: Callable[[AsyncSession], object]
+) -> list[int]:
+    attempts: list[int] = []
+    real_apply_rows = ticket_import_service._apply_rows
+
+    async def apply_rows_then_clash(session: AsyncSession, *args: Any) -> Any:
+        result = await real_apply_rows(session, *args)
+        attempts.append(1)
+        # Not flushed here, so the clash surfaces at the service's commit,
+        # where a real concurrent insert would surface.
+        session.add(make_conflict(session))
+        return result
+
+    monkeypatch.setattr(ticket_import_service, "_apply_rows", apply_rows_then_clash)
+    return attempts
+
+
+async def test_a_ticket_id_clash_on_every_attempt_gives_up_after_three_without_writing_anything(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def concurrent_ticket(session: AsyncSession) -> Ticket:
+        return Ticket(
+            ticket_id="111111111", customer="Other", priority=Priority.LOW, status=Status.NEW, hours=Decimal("1.0")
+        )
+
+    attempts = _clash_after_each_check(monkeypatch, concurrent_ticket)
+
+    with pytest.raises(ImportConflictError):
+        await import_tickets_csv(db_session, _csv("111111111,Acme,low,new,1.5", "222222222,Globex,high,new,4.0"))
+
+    assert len(attempts) == 3
+    # All or nothing, so the row without a clash was not kept either.
+    stored = await db_session.scalars(select(Ticket.ticket_id))
+    assert stored.all() == []
+
+
+async def test_a_violation_of_any_other_constraint_is_raised_not_retried(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only a ticket_id clash means "another request got there first". Any
+    # other constraint is a real fault, and retrying or reporting it as a
+    # 409 would hide it.
+    db_session.add(User(username="taken", email="taken@example.com", password_hash="x", role=Role.AGENT))
+    await db_session.commit()
+
+    def duplicate_user(session: AsyncSession) -> User:
+        return User(username="taken", email="other@example.com", password_hash="x", role=Role.AGENT)
+
+    attempts = _clash_after_each_check(monkeypatch, duplicate_user)
+
+    with pytest.raises(IntegrityError):
+        await import_tickets_csv(db_session, _csv("111111111,Acme,low,new,1.5"))
+
+    assert len(attempts) == 1

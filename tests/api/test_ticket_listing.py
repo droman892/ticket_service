@@ -120,6 +120,94 @@ async def test_filter_by_assigned_agent_id(
     assert response.json()["total"] == 2
 
 
+async def _listed_ticket_ids(client: AsyncClient, headers: dict[str, str], query: str) -> list[str]:
+    response = await client.get(f"/tickets?{query}&sort=ticket_id&order=asc", headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # total counts with the same filters as the page, so it must agree.
+    assert body["total"] == len(body["items"])
+    return [item["ticket_id"] for item in body["items"]]
+
+
+async def _seed_filter_tickets(session: AsyncSession) -> None:
+    rows = [
+        ("111111111", "Acme", Priority.LOW, Decimal("1.5")),
+        ("222222222", "Acme Corp", Priority.HIGH, Decimal("2.0")),
+        ("333333333", "acme", Priority.HIGH, Decimal("1.5")),
+        ("444444444", "Globex", Priority.MEDIUM, Decimal("10.0")),
+    ]
+    for ticket_id, customer, priority, hours in rows:
+        session.add(Ticket(ticket_id=ticket_id, customer=customer, priority=priority, status=Status.OPEN, hours=hours))
+    await session.flush()
+
+
+async def test_filter_by_ticket_id_returns_only_that_ticket(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    headers = auth_headers(await make_user(username="agent1"))
+    await _seed_filter_tickets(db_session)
+
+    assert await _listed_ticket_ids(client, headers, "ticket_id=222222222") == ["222222222"]
+    # An exact match, so a prefix finds nothing.
+    assert await _listed_ticket_ids(client, headers, "ticket_id=2222") == []
+
+
+async def test_filter_by_customer_is_an_exact_case_sensitive_match(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    headers = auth_headers(await make_user(username="agent1"))
+    await _seed_filter_tickets(db_session)
+
+    # Neither "Acme Corp" (a longer name) nor "acme" (other case) matches.
+    assert await _listed_ticket_ids(client, headers, "customer=Acme") == ["111111111"]
+    assert await _listed_ticket_ids(client, headers, "customer=Acme%20Corp") == ["222222222"]
+
+
+async def test_filter_by_priority(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    headers = auth_headers(await make_user(username="agent1"))
+    await _seed_filter_tickets(db_session)
+
+    assert await _listed_ticket_ids(client, headers, "priority=high") == ["222222222", "333333333"]
+
+
+async def test_filter_by_hours_compares_the_number_not_its_spelling(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    headers = auth_headers(await make_user(username="agent1"))
+    await _seed_filter_tickets(db_session)
+
+    assert await _listed_ticket_ids(client, headers, "hours=1.5") == ["111111111", "333333333"]
+    assert await _listed_ticket_ids(client, headers, "hours=2") == ["222222222"]
+    assert await _listed_ticket_ids(client, headers, "hours=10.00") == ["444444444"]
+
+
+async def test_filters_combine_so_a_ticket_must_match_every_one(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+) -> None:
+    headers = auth_headers(await make_user(username="agent1"))
+    await _seed_filter_tickets(db_session)
+
+    assert await _listed_ticket_ids(client, headers, "priority=high&hours=1.5") == ["333333333"]
+    assert await _listed_ticket_ids(client, headers, "customer=Globex&priority=low") == []
+
+
 async def test_sort_by_hours_descending(
     client: AsyncClient,
     db_session: AsyncSession,
