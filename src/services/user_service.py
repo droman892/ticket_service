@@ -39,11 +39,37 @@ class LastAdminError(Exception):
 
 
 async def set_password(user: User, password: str) -> None:
+    """Hash a new password and apply it. Every password change goes through
+    here or, when the hash has to be computed earlier, apply_password_hash."""
+    apply_password_hash(user, await hash_password_async(password))
+
+
+def apply_password_hash(user: User, password_hash: str) -> None:
     """The only place a password changes. Bumping token_version here means
     every path (self-service, admin, reset code) revokes existing tokens,
-    and a new path can't forget to."""
-    user.password_hash = await hash_password_async(password)
+    and a new path can't forget to. It takes a finished hash so a caller
+    can run the slow hashing before it takes any lock."""
+    user.password_hash = password_hash
     user.token_version += 1
+
+
+async def _flush(session: AsyncSession) -> None:
+    """Flush pending changes. A duplicate username or email becomes
+    DuplicateUserError, any other violation is re-raised, and both roll
+    back first, so every flush of a user change fails the same way."""
+    try:
+        # Flushing (not just adding) is what actually sends the INSERT or
+        # UPDATE and lets the DB's unique constraints on username and email
+        # reject a duplicate. The constraint, not a pre-check, is the real
+        # safeguard (a pre-check has a race between two concurrent
+        # requests).
+        await session.flush()
+    except IntegrityError as exc:
+        await session.rollback()
+        # Any other violation is a bug, and a 409 would hide it.
+        if (field := _conflicting_field(exc)) is None:
+            raise
+        raise DuplicateUserError(field) from exc
 
 
 async def create_user(session: AsyncSession, data: UserCreate) -> User:
@@ -54,19 +80,7 @@ async def create_user(session: AsyncSession, data: UserCreate) -> User:
         role=data.role,
     )
     session.add(user)
-    try:
-        # Flushing (not just adding) is what actually sends the INSERT and
-        # lets the DB's unique constraints on username and email reject a
-        # duplicate — the constraint, not a pre-check, is the real
-        # safeguard (a pre-check has a race between two concurrent
-        # requests).
-        await session.flush()
-    except IntegrityError as exc:
-        await session.rollback()
-        # Any other violation is a bug, and a 409 would hide it.
-        if (field := _conflicting_field(exc)) is None:
-            raise
-        raise DuplicateUserError(field) from exc
+    await _flush(session)
 
     await session.commit()
     await session.refresh(user)
@@ -78,27 +92,61 @@ async def _ensure_an_admin_remains(session: AsyncSession, user: User, data: User
         # A promotion, reactivation or no-op can only add admins, whatever
         # the target's current state, so it needs no admin locks.
         return
-    # Lock order matters: every role or activation change takes the admin
-    # locks first (always in id order), then the target row, so two such
-    # updates can never each hold a lock the other is waiting for.
-    admin_ids = await user_repository.lock_active_admin_ids(session)
     # The router loaded `user` before any lock, so its role and is_active
     # may be stale. If a concurrent request made this user an admin after
     # that read, a stale "agent" would skip the check below and could
     # deactivate the last admin. Re-reading under a row lock decides on the
-    # committed state, which cannot change until this transaction ends.
-    await session.refresh(user, with_for_update=True)
+    # latest committed state, which cannot change until this transaction
+    # ends. The lock mode is the one this update's own UPDATE will need, so
+    # the UPDATE never has to strengthen it later. FOR NO KEY UPDATE covers
+    # role and is_active and still lets other transactions insert rows that
+    # reference this user (a ticket decision's foreign key check holds a key
+    # share lock on the user). email has a unique index, which PostgreSQL
+    # treats as a key, so changing it needs FOR UPDATE, and that waits for
+    # every key share holder. Taking the weaker lock here would move that
+    # wait into the UPDATE, after the removal lock below, where its holder
+    # must not wait on any row lock. The refresh expires the target's
+    # unflushed changes before its own autoflush, so flush first or they
+    # would be silently discarded. That flush can hit a unique index like
+    # update_user's own, so it fails the same way.
+    await _flush(session)
+    lock_mode: dict[str, bool] | bool = True if data.email is not None else {"key_share": True}
+    await session.refresh(user, with_for_update=lock_mode)
 
     removes_admin = (
         user.role is Role.ADMIN
         and user.is_active
         and ((data.role is not None and data.role is not Role.ADMIN) or data.is_active is False)
     )
-    if removes_admin and not [admin_id for admin_id in admin_ids if admin_id != user.id]:
+    if not removes_admin:
+        # An agent edit holds just its own row and never waits on admins.
+        return
+    # Why this can't deadlock: without the removal lock, every update_user
+    # holds at most one user row. Whoever holds the removal lock already
+    # holds its target row in the mode its UPDATE needs, takes no further
+    # row locks and never waits on another removal. Its UPDATE may still
+    # wait on a unique index check against an uncommitted row with the
+    # same email, such as a concurrent user creation's. That transaction
+    # never takes the removal lock, so it never waits for this one, and
+    # the holder can always finish and release both. Taking the removal
+    # lock before the target would break that, because the holder would
+    # then wait on a row another removal holds while that one waits for
+    # the lock.
+    await user_repository.lock_admin_removals(session)
+    # This relies on READ COMMITTED. The count is a new statement, so it
+    # gets a new snapshot and sees every removal that committed while this
+    # transaction waited for the lock. Under REPEATABLE READ it would count
+    # admins from before the wait.
+    if await user_repository.count_active_admins_other_than(session, user.id) == 0:
         raise LastAdminError()
 
 
 async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> User:
+    # Hashed before the admin check, because that check may take the admin
+    # removal lock, and a deliberately slow hash under it would make every
+    # other admin removal wait. Applied after it with the other fields.
+    password_hash = await hash_password_async(data.password) if data.password is not None else None
+
     # Checked before any field is applied, so a refused update changes nothing.
     await _ensure_an_admin_remains(session, user, data)
 
@@ -108,16 +156,10 @@ async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> Us
         user.role = data.role
     if data.is_active is not None:
         user.is_active = data.is_active
-    if data.password is not None:
-        await set_password(user, data.password)
+    if password_hash is not None:
+        apply_password_hash(user, password_hash)
 
-    try:
-        await session.flush()
-    except IntegrityError as exc:
-        await session.rollback()
-        if (field := _conflicting_field(exc)) is None:
-            raise
-        raise DuplicateUserError(field) from exc
+    await _flush(session)
 
     await session.commit()
     await session.refresh(user)
