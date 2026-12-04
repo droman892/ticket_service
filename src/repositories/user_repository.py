@@ -18,6 +18,18 @@ async def get_by_id(session: AsyncSession, user_id: int) -> User | None:
     return await session.get(User, user_id)
 
 
+async def get_by_id_for_share(session: AsyncSession, user_id: int) -> User | None:
+    """The user's latest committed state, with the row share-locked until
+    the transaction ends, so no other transaction can change it meanwhile.
+    populate_existing makes the read replace a copy the session already
+    holds (the caller's own account, for example), which would otherwise be
+    returned as it was first loaded."""
+    result = await session.execute(
+        select(User).where(User.id == user_id).with_for_update(read=True).execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
 async def list_all(session: AsyncSession) -> list[User]:
     result = await session.execute(select(User).order_by(User.id))
     return list(result.scalars().all())

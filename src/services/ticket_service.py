@@ -28,7 +28,22 @@ async def _validate_assigned_agent(session: AsyncSession, agent_id: int) -> None
     # Active as well as an agent: a deactivated agent can't log in, so a
     # ticket handed to them could only sit there (FR21 covers tickets they
     # already held, not new assignments).
-    user = await user_repository.get_by_id(session, agent_id)
+    #
+    # FOR SHARE, because a plain read could see the agent as active while a
+    # deactivation is about to commit, and the ticket would then go to an
+    # agent who can no longer log in. The share lock waits for an open
+    # deactivation (which holds the row FOR NO KEY UPDATE) and, under READ
+    # COMMITTED, re-reads the version it committed. A deactivation that
+    # starts later waits until this ticket commits, and the ticket then
+    # stays with the agent like any other they held (FR21). A deactivation
+    # touches only its own user row, never tickets, so neither side can end
+    # up waiting on the other. The lock also briefly holds up any other
+    # update of the agent's row, such as a password change, until this
+    # transaction commits. PostgreSQL lets new share locks through while an
+    # update waits, so a steady stream of overlapping assignments to one
+    # agent could delay that agent's deactivation. Assignment transactions
+    # are short, so the wait ends as soon as they stop overlapping.
+    user = await user_repository.get_by_id_for_share(session, agent_id)
     if user is None or user.role is not Role.AGENT or not user.is_active:
         raise InvalidAssignedAgentError(f"assigned_agent_id {agent_id} does not reference an active agent")
 
