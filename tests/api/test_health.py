@@ -3,6 +3,7 @@ import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -270,6 +271,40 @@ async def test_stopping_a_finished_probe_leaves_its_pooled_connection_working() 
         async with AsyncSession(engine) as session:
             assert (await session.execute(text("SELECT 1"))).scalar_one() == 1
     finally:
+        await engine.dispose()
+
+
+async def test_a_probe_stuck_closing_its_session_can_still_be_aborted(
+    proxy: FreezableProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The database can go silent after answering SELECT 1 but before the
+    # session's closing ROLLBACK returns. The probe must still be abortable
+    # there, or it keeps a pooled connection until the OS gives up on TCP.
+    class FreezeAfterQuery(AsyncSession):
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            result = await super().execute(*args, **kwargs)
+            proxy.freeze()
+            return result
+
+    monkeypatch.setattr(health, "AsyncSession", FreezeAfterQuery)
+    port = await proxy.start()
+    engine = create_async_engine(make_url(get_settings().test_database_url).set(host="127.0.0.1", port=port))
+    probe = health._Probe(engine)
+    task = asyncio.create_task(probe.run())
+    try:
+        # Long enough for the query to finish and the ROLLBACK to be sent.
+        await asyncio.sleep(0.5)
+        assert not task.done()
+
+        health._stop(probe, task)
+
+        await asyncio.wait({task}, timeout=1)
+        assert task.done()
+        assert engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+    finally:
+        proxy.thaw()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await engine.dispose()
 
 

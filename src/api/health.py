@@ -88,10 +88,15 @@ class _Probe:
             self._driver_connection = raw.driver_connection
             try:
                 await session.execute(HEALTH_PROBE)
+                # Closed here, not by the block's exit, because closing sends
+                # a ROLLBACK that a silent database never answers, and the
+                # block's exit shields its close from cancellation. Here the
+                # connection can still be aborted.
+                await session.close()
             finally:
-                # Leaving the session block hands the connection back to
-                # the pool, where another request may use it, so abort must
-                # never reach it after this point.
+                # The close hands the connection back to the pool, where
+                # another request may use it, so abort must never reach it
+                # after this point.
                 self._driver_connection = None
 
     def abort(self) -> None:
