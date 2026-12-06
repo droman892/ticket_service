@@ -24,7 +24,7 @@ See `docs/requirements.md` for the full, locked specification. At a high level: 
 
 - `POST /auth/login` (bearer token, 60-minute TTL), password hashing, and the `get_current_user`/`require_role` dependencies every other endpoint builds on.
 - `POST /auth/change-password` (any logged-in user, current password required) and `POST /auth/password-reset/request` and `/confirm` (an emailed single-use code). Any password change logs that user out everywhere.
-- Admin-only `GET /users`, `POST /users` and `PATCH /users/{id}`. There is no delete endpoint, because accounts are deactivated, never removed.
+- Admin-only `GET /users`, `POST /users` and `PATCH /users/{id}`. There is no delete endpoint because accounts are deactivated, never removed.
 - `POST /tickets`, `GET /tickets/{id}` and `PATCH /tickets/{id}` with ownership rules and the lifecycle rules. An agent edits only their own assigned tickets and can never reassign one. Every ticket starts `new`, moves only along the allowed transitions, and leaves `resolved` only through `POST /tickets/{id}/resolution`, where a rejection requires a note.
 - `GET /tickets` (filter/sort on every column but `id`, default page size 30, max 100) and `GET /tickets/summary` (counts by status/priority/customer).
 - Admin-only `POST /tickets/import` (CSV, 5 MB cap). It reuses the same validation as `POST /tickets` row by row and reports every skipped row with a reason rather than failing the whole file. Its `create` mode never touches existing tickets, and its `update` mode advances them where the lifecycle allows.
@@ -186,7 +186,7 @@ Press `Ctrl+C` in the server's terminal, then run `docker compose stop` to stop 
 
 ## Tests
 
-Requires the Postgres container to be running (`docker compose up -d db`) — the test suite runs real migrations against `ticket_service_test` and exercises actual database constraints, not mocks. Mailpit is not needed, because tests replace the email sender with an in-memory outbox and never open an SMTP connection.
+Requires the Postgres container to be running (`docker compose up -d db`) — the test suite runs real migrations against `ticket_service_test` and exercises actual database constraints, not mocks. Mailpit is not needed because tests replace the email sender with an in-memory outbox and never open an SMTP connection.
 
 ```powershell
 .venv\Scripts\python -m pytest

@@ -23,6 +23,6 @@ Three alternatives were rejected. An additive import mode (adding a row's `hours
 
 - The `status` enum is rebuilt by a migration, because Postgres can add enum values but cannot rename or remove them. Existing `open` and `in_progress` tickets without an agent become `new`, since they no longer meet the rule for those statuses. The downgrade is lossy and maps each new status to its nearest old one.
 - Status values no longer match csv_extractor's three, so a CSV produced by that tool needs its `status` column mapped before import.
-- A CSV row cannot accept or reject a resolution, because it has no column for the decision's note. Closing a resolved ticket always goes through the resolution endpoint.
+- A CSV row cannot accept or reject a resolution because it has no column for the decision's note. Closing a resolved ticket always goes through the resolution endpoint.
 - The "status after `new` requires an agent" rule is enforced in the application only. A database CHECK would fail on closed tickets imported unassigned under the old rules.
 - Customers cannot yet record their own decisions, and resolved tickets do not close automatically. Both are planned (requirements.md, section 7) and need customer identities and a scheduled job respectively.
