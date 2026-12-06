@@ -14,6 +14,14 @@ class Role(str, enum.Enum):
 
 class User(Base):
     __tablename__ = "users"
+    # A password change sets token_version to a SQL expression (see
+    # apply_password_hash), so the new value exists only in the database.
+    # Without this the attribute is expired after the flush, and reading it
+    # would need a lazy load that async code cannot make. With it, the flush
+    # loads back every expired column that has a server default or an
+    # onupdate (updated_at by RETURNING, token_version by a SELECT in the
+    # same transaction), so the object holds the stored values.
+    __mapper_args__ = {"eager_defaults": True}
 
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(50), unique=True, index=True)

@@ -50,7 +50,14 @@ def apply_password_hash(user: User, password_hash: str) -> None:
     and a new path can't forget to. It takes a finished hash so a caller
     can run the slow hashing before it takes any lock."""
     user.password_hash = password_hash
-    user.token_version += 1
+    # Incremented in SQL, not in Python. Two changes that both loaded the
+    # user at version N would otherwise both write N + 1, and a token issued
+    # between them would survive the second change. The database applies
+    # each increment to the latest committed value instead. Until the next
+    # flush the attribute holds that SQL expression, not a number, so read
+    # it only after a flush or commit. The flush reloads it because the
+    # User mapper sets eager_defaults and the column has a server default.
+    user.token_version = User.token_version + 1
 
 
 async def _flush(session: AsyncSession) -> None:
