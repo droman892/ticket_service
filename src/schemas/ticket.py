@@ -19,12 +19,26 @@ from .common import NOT_BLANK, NUL_FREE, DbId, RequestModel
 
 MIN_HOURS = Decimal("0.5")
 MAX_HOURS = Decimal(40)
+# The column is Numeric(4, 1), so a valid value needs at most 3 digits
+# ("40.0"). The cap leaves room for trailing zeros such as "2.50" or
+# "40.000000" and still bounds the exact check below to a few digits.
+MAX_HOURS_DIGITS = 8
 
 
+# The exact checks below see the value only after parsing. A JSON number is
+# parsed as a binary float first, so 2.4999999999999999999 arrives as 2.5
+# and is accepted. The never-round guarantee covers string input, which is
+# also what CSV rows and query parameters carry.
 def _half_hour_step(value: Decimal) -> Decimal:
-    # Fraction, not Decimal arithmetic: Decimal rounds to 28 significant
-    # digits, so 1.000...0001 (thousands of digits) doubles to exactly 2 and
-    # passes, then is silently stored as 1.0. Fraction is exact. The range
+    # The digit count is checked first because converting a Decimal to a
+    # Fraction costs time quadratic in its length, and 1.000...0001 with a
+    # million digits passes the range check and would block the event loop
+    # for over a minute. Counting the digits is linear and cheap.
+    if len(value.as_tuple().digits) > MAX_HOURS_DIGITS:
+        raise ValueError(f"hours must have at most {MAX_HOURS_DIGITS} digits")
+    # Fraction, not Decimal arithmetic. Decimal rounds to the context
+    # precision, so a value just off a step could double to a whole number
+    # and pass, then be silently stored rounded. Fraction is exact. The range
     # check runs first, so a huge exponent never gets this far.
     if (Fraction(value) * 2).denominator != 1:
         raise ValueError("hours must be in increments of 0.5")
@@ -35,6 +49,9 @@ def _half_hour_step(value: Decimal) -> Decimal:
 # hours filter. Bounding the filter matters as much as the bodies: a finite
 # Decimal such as 1e1000000 passes Pydantic but cannot be encoded as a
 # PostgreSQL numeric, so an unbounded filter fails in the driver as a 500.
+# The digit cap lives in the validator rather than in Field(max_digits=...),
+# because Pydantic counts digits after rounding to 28 significant digits. It
+# rejects 1.00000001 but accepts 1.000...0001 with a thousand zeros.
 Hours = Annotated[Decimal, Field(ge=MIN_HOURS, le=MAX_HOURS), AfterValidator(_half_hour_step)]
 
 # max_length sits inside the type, before the validator, so that it still

@@ -88,7 +88,7 @@ Status: locked. The implementation follows this specification. Revised 2026-11-1
 4. Tokens expire after a fixed 60-minute TTL; there is no refresh-token flow in v1 (re-login on expiry).
 
 ### Tickets
-5. `POST /tickets` creates a ticket with `status=new`. The request fails `422` with field-level errors if any field violates the shared validation rules (9-digit `ticket_id`, `customer` ≤30 chars, `priority` in low/medium/high, `hours` 0.5–40 in 0.5 steps), or if `status` is sent with any value other than `new`.
+5. `POST /tickets` creates a ticket with `status=new`. The request fails `422` with field-level errors if any field violates the shared validation rules (9-digit `ticket_id`, `customer` ≤30 chars, `priority` in low/medium/high, `hours` 0.5–40 in 0.5 steps and at most 8 significant digits, trailing zeros included), or if `status` is sent with any value other than `new`.
 6. `POST /tickets` with a `ticket_id` that already exists fails `409`.
 7. `PATCH /tickets/{id}` by an agent whose id ≠ `assigned_agent_id` fails `403`.
 8. `PATCH /tickets/{id}` attempting a disallowed status transition (see lifecycle) fails `409`.
