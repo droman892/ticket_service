@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Callable
 
 import pytest
 import pytest_asyncio
+from fastapi import Response
 from httpx import AsyncClient
 from sqlalchemy import URL, make_url, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
@@ -247,3 +248,65 @@ async def test_health_returns_503_when_the_database_answers_too_slowly(
 
     assert response.status_code == 503
     assert response.json() == UNAVAILABLE_BODY
+
+
+async def test_stopping_a_finished_probe_leaves_its_pooled_connection_working() -> None:
+    # A request can be cancelled just after its probe finished, before it
+    # wakes from the wait. The probe's connection is back in the pool by
+    # then and may already serve another request, so stopping the probe
+    # must not terminate it.
+    engine = create_async_engine(get_settings().test_database_url, pool_size=1, max_overflow=0)
+    try:
+        probe = health._Probe(engine)
+        task = asyncio.create_task(probe.run())
+        await task
+
+        health._stop(probe, task)
+        # A cancel can also land after the connection went back to the pool
+        # but before the task is marked done, when only the probe's own
+        # reset keeps abort away from it.
+        probe.abort()
+
+        async with AsyncSession(engine) as session:
+            assert (await session.execute(text("SELECT 1"))).scalar_one() == 1
+    finally:
+        await engine.dispose()
+
+
+async def test_a_health_request_cancelled_mid_check_aborts_its_probe(proxy: FreezableProxy) -> None:
+    # A request can be cancelled while it waits for the probe (a server
+    # shutting down, a timeout in front of the route). The probe task must
+    # not be left behind on a silent connection, unreferenced and holding a
+    # pooled connection, with any error it ends in never retrieved.
+    port = await proxy.start()
+    engine = create_async_engine(make_url(get_settings().test_database_url).set(host="127.0.0.1", port=port))
+    probes: set[asyncio.Task[object]] = set()
+    try:
+        async with AsyncSession(engine) as session:
+            # Opens and pools a working connection before the database goes
+            # silent, so the probe below is stuck mid-query, not connecting.
+            assert await health.health(Response(), session) == health.HealthResponse(status="ok")
+            proxy.freeze()
+            before = asyncio.all_tasks()
+            request = asyncio.create_task(health.health(Response(), session))
+            # Long enough for the probe to send its query, far short of the
+            # check's own timeout, so the request is still waiting.
+            await asyncio.sleep(0.3)
+            probes = {task for task in asyncio.all_tasks() - before if task is not request}
+            assert len(probes) == 1 and not request.done()
+
+            request.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await request
+
+            # Still frozen, so only an aborted connection lets the probe end.
+            await asyncio.wait(probes, timeout=1)
+            assert all(probe.done() for probe in probes)
+            assert not health._unwinding
+            assert engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+    finally:
+        proxy.thaw()
+        for probe in probes:
+            probe.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
+        await engine.dispose()

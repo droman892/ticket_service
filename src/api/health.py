@@ -13,8 +13,8 @@ a query that is already running makes asyncpg send PostgreSQL a cancel
 request on a new connection and wait, with no time limit, for the server
 to close it. A server that accepted the connection and then went silent
 never closes it, so awaiting the cancelled query would hold the request
-until the operating system gives up on the socket. A probe that times out
-has its connection aborted instead, which ends that wait, so the probe
+until the operating system gives up on the socket. A probe that times out,
+or whose request is cancelled, has its connection aborted instead, which ends that wait, so the probe
 unwinds at once and holds no connection after the response.
 """
 
@@ -62,7 +62,8 @@ router = APIRouter(tags=["health"])
 # Monitors and proxies must never be served a cached answer.
 _NO_STORE = {"Cache-Control": "no-store"}
 
-# Probes that timed out and are still unwinding. asyncio keeps only a weak
+# Probes that have not finished, including any that timed out or whose
+# request was cancelled and are still unwinding. asyncio keeps only a weak
 # reference to a task, so these strong ones stop a task from being
 # collected halfway through. Each one leaves the set when it finishes.
 _unwinding: set[asyncio.Task[None]] = set()
@@ -85,7 +86,13 @@ class _Probe:
             connection = await session.connection()
             raw = await connection.get_raw_connection()
             self._driver_connection = raw.driver_connection
-            await session.execute(HEALTH_PROBE)
+            try:
+                await session.execute(HEALTH_PROBE)
+            finally:
+                # Leaving the session block hands the connection back to
+                # the pool, where another request may use it, so abort must
+                # never reach it after this point.
+                self._driver_connection = None
 
     def abort(self) -> None:
         """Drops the connection's socket at once. asyncpg's terminate()
@@ -96,6 +103,17 @@ class _Probe:
         a wait for the pool promptly."""
         if self._driver_connection is not None:
             self._driver_connection.terminate()
+
+
+def _stop(probe: _Probe, task: asyncio.Task[None]) -> None:
+    """Ends a probe whose result is no longer wanted. The connection is
+    aborted first, so the cancelled query does not wait on the server. A
+    probe that already finished has nothing to stop, and its connection is
+    back in the pool."""
+    if task.done():
+        return
+    probe.abort()
+    task.cancel()
 
 
 def _unavailable(reason: str) -> JSONResponse:
@@ -119,16 +137,24 @@ async def health(response: Response, session: AsyncSession = Depends(get_session
     # connection, because the probe's session opens its connection lazily.
     probe = _Probe(session.bind)
     task = asyncio.create_task(probe.run())
-    done, _ = await asyncio.wait({task}, timeout=HEALTH_CHECK_TIMEOUT_SECONDS)
+    # Tracked from the start, not only after a timeout, because the request
+    # itself can be cancelled while it waits, and then nothing else holds
+    # the probe.
+    _unwinding.add(task)
+    task.add_done_callback(_unwinding.discard)
+    # Reading the outcome when it lands keeps asyncio from logging
+    # "exception was never retrieved" for a probe whose result nobody reads.
+    task.add_done_callback(lambda finished: finished.cancelled() or finished.exception())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=HEALTH_CHECK_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+        # asyncio.wait leaves the task running when its caller is cancelled.
+        # Left alone on a silent database it would hold its connection until
+        # the operating system gave up on the socket.
+        _stop(probe, task)
+        raise
     if not done:
-        probe.abort()
-        task.cancel()
-        _unwinding.add(task)
-        task.add_done_callback(_unwinding.discard)
-        # Reading the outcome when it lands keeps asyncio from logging
-        # "exception was never retrieved" for an error this response has
-        # already reported.
-        task.add_done_callback(lambda finished: finished.cancelled() or finished.exception())
+        _stop(probe, task)
         return _unavailable("TimeoutError")
     # Any failure of the probe means the database is unavailable. A narrower
     # list misses driver errors raised while connecting (a missing
