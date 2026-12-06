@@ -58,17 +58,26 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
         raise MalformedCsvError("File contains a NUL byte")
 
     reader = csv.DictReader(io.StringIO(text))
-    # The length check catches a repeated column, which a set comparison
-    # alone hides. DictReader keeps only the last value for a repeated name,
-    # so the row would silently use it and miscount its columns.
-    if (
-        reader.fieldnames is None
-        or len(reader.fieldnames) != len(REQUIRED_COLUMNS)
-        or set(reader.fieldnames) != REQUIRED_COLUMNS
-    ):
-        raise MalformedCsvError(f"CSV header must be exactly: {', '.join(sorted(REQUIRED_COLUMNS))}")
-
-    rows = list(reader)
+    try:
+        fieldnames = reader.fieldnames
+        # The length check catches a repeated column, which a set comparison
+        # alone hides. DictReader keeps only the last value for a repeated
+        # name, so the row would silently use it and miscount its columns.
+        if fieldnames is None or len(fieldnames) != len(REQUIRED_COLUMNS) or set(fieldnames) != REQUIRED_COLUMNS:
+            raise MalformedCsvError(f"CSV header must be exactly: {', '.join(sorted(REQUIRED_COLUMNS))}")
+        rows = list(reader)
+    except csv.Error as exc:
+        # The parser refuses a field over csv.field_size_limit() (131,072
+        # characters by default), in the header or any row. A field that
+        # long is never a real ticket value, so the file is malformed. Any
+        # other parser error means the same thing, and only the field limit
+        # gets its own wording, because the caller can act on it.
+        reason = (
+            f"a field is longer than {csv.field_size_limit()} characters"
+            if "field limit" in str(exc)
+            else "the parser could not read it"
+        )
+        raise MalformedCsvError(f"File is not a readable CSV: {reason}") from exc
 
     # Pass 1: validate every row's fields against the same rules POST
     # /tickets uses, without touching the DB yet. status is required here
@@ -84,7 +93,7 @@ async def import_tickets_csv(session: AsyncSession, content: bytes, mode: Import
     # several lines still maps to one row, as it does in a spreadsheet.
     for row_number, row in enumerate(rows, start=2):
         raw_ticket_id = (row.get("ticket_id") or "").strip()
-        shape_error = _column_count_error(row, len(reader.fieldnames))
+        shape_error = _column_count_error(row, len(REQUIRED_COLUMNS))
         if shape_error is not None:
             errors.append(ImportRowError(row_number=row_number, ticket_id=raw_ticket_id, reason=shape_error))
             continue

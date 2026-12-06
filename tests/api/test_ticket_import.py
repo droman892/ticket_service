@@ -67,6 +67,41 @@ async def test_malformed_csv_header_fails_422(
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize("where", ["row", "header"])
+async def test_a_field_too_long_for_the_csv_parser_fails_422(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+    where: str,
+) -> None:
+    # Python's csv module refuses a field over 131,072 characters with its
+    # own error. Under the 5 MB cap that is a malformed file, not a 500.
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    long_field = "x" * 140_000
+    if where == "row":
+        content = HEADER + f"111111111,{long_field},low,new,1.5\n"
+    else:
+        content = f"ticket_id,{long_field},priority,status,hours\n111111111,Acme,low,new,1.5\n"
+
+    response = await client.post(
+        "/tickets/import",
+        files={"file": ("long.csv", content.encode("utf-8"), "text/csv")},
+        headers=auth_headers(admin),
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "Request validation failed",
+        "errors": [
+            {
+                "field": "file",
+                "location": "file",
+                "message": "File is not a readable CSV: a field is longer than 131072 characters",
+            }
+        ],
+    }
+
+
 async def test_oversized_file_fails_413(
     client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
 ) -> None:
