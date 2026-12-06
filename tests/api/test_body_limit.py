@@ -406,6 +406,27 @@ async def test_an_error_the_middleware_did_not_cause_propagates_and_nothing_is_s
     assert sent == []
 
 
+async def test_an_unrelated_error_after_the_limit_was_passed_still_propagates_after_the_413() -> None:
+    # The 413 is still owed, but an app bug raised on the way out must not
+    # vanish with it, or the server logs nothing about it.
+    sent: list[Message] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await receive()
+        except _BodyTooLarge:
+            pass
+        raise RuntimeError("app bug")
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    with pytest.raises(RuntimeError, match="app bug"):
+        await BodySizeLimit(app, default=SMALL)(_scope(content_length=100), _chunked_receive([], []), send)
+
+    assert [message.get("status") for message in sent if message["type"] == "http.response.start"] == [413]
+
+
 async def test_an_error_after_the_response_started_propagates_even_once_the_limit_was_passed() -> None:
     # The status line is already out, so a 413 can no longer replace it.
     # Swallowing the error would leave the client with a truncated response

@@ -16,7 +16,9 @@ normally, and the server would then read and discard the whole unread body
 to keep the connection open for the next request. So any response that
 starts while the request body is still unread, in whole or in part, carries
 `connection: close`, and the server closes the connection instead of
-draining it. Refusing every declared length over the largest route limit
+draining it. That includes the 500 for an unhandled error, which this
+middleware sends itself because Starlette sends its own from outside every
+user middleware. Refusing every declared length over the largest route limit
 was rejected because it does not cover chunked bodies, and a route that
 reads nothing would still drain up to that limit.
 
@@ -31,11 +33,12 @@ framework version stopped setting the key, every route would fall back to
 the smaller default, which fails safe and breaks the import tests loudly.
 """
 
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
@@ -146,18 +149,58 @@ class BodySizeLimit:
 
         try:
             await self.app(scope, limited_receive, guarded_send)
-        except Exception:
+        except Exception as exc:
             # Only the failure this middleware caused is absorbed. Anything
             # else, or anything after a response began, must still surface.
+            if exceeded is not None and not response_started and not _caused_by_limit(exc):
+                # The 413 is still owed, and the unrelated error is raised
+                # after it so the server logs it.
+                await _send_413(exceeded, scope, receive, send)
+                raise
             if exceeded is None or response_started:
+                if body_unread and not response_started:
+                    # Starlette's own 500 is sent from outside this
+                    # middleware, so it would skip guarded_send and leave the
+                    # connection open to be drained. This 500 goes out
+                    # through the outer send instead, which tells Starlette a
+                    # response has started, so it sends nothing more and
+                    # still re-raises for the server to log. The body is the
+                    # same plain text Starlette sends and never a traceback.
+                    # The original error is the one re-raised even if this
+                    # send fails, so the log names the real cause. An app-level
+                    # 500 handler or debug page is bypassed for these requests
+                    # only, and the app registers neither.
+                    server_error = PlainTextResponse(
+                        "Internal Server Error", status_code=500, headers={"connection": "close"}
+                    )
+                    with contextlib.suppress(Exception):
+                        await server_error(scope, receive, send)
                 raise
         if exceeded is not None and not response_started:
-            # The rest of the body is still unread on the connection, and a
-            # chunked one has no declared end. Reusing the connection would
-            # mean reading all of it first, the very cost the limit exists
-            # to avoid, so the 413 tells server and client to close it.
-            response = JSONResponse({"detail": exceeded.detail}, status_code=413, headers={"connection": "close"})
-            await response(scope, receive, send)
+            await _send_413(exceeded, scope, receive, send)
+
+
+async def _send_413(exceeded: BodyLimit, scope: Scope, receive: Receive, send: Send) -> None:
+    # The rest of the body is still unread on the connection, and a chunked
+    # one has no declared end. Reusing the connection would mean reading all
+    # of it first, the very cost the limit exists to avoid, so the 413 tells
+    # server and client to close it.
+    response = JSONResponse({"detail": exceeded.detail}, status_code=413, headers={"connection": "close"})
+    await response(scope, receive, send)
+
+
+def _caused_by_limit(exc: BaseException) -> bool:
+    """Whether the exception is the limit's own, directly or as the cause or
+    context of what the app raised instead (FastAPI, for example, re-raises a
+    failed body read as its own error)."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, _BodyTooLarge):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _has_body(scope: Scope) -> bool:
