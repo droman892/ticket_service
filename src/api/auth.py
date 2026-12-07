@@ -15,8 +15,8 @@ from ..schemas.auth import (
 )
 from ..services.auth_service import AuthenticationError, authenticate, issue_token
 from ..services.password_reset_service import InvalidResetCodeError, issue_reset_code, redeem_reset_code
-from ..services.user_service import IncorrectPasswordError, change_own_password
-from .deps import get_current_user, get_email_sender
+from ..services.user_service import CredentialsRevokedError, IncorrectPasswordError, change_own_password
+from .deps import get_current_user, get_email_sender, unauthorized
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -50,6 +50,8 @@ async def change_password(
         await change_own_password(session, user, body.current_password, body.new_password)
     except IncorrectPasswordError:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect") from None
+    except CredentialsRevokedError:
+        raise unauthorized() from None
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

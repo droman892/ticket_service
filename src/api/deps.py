@@ -22,7 +22,7 @@ from .errors import validation_error
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def _unauthorized() -> HTTPException:
+def unauthorized() -> HTTPException:
     """A new exception for every 401. One shared instance would gain a
     traceback segment on each raise and keep every request's frames, bearer
     token included, alive for the life of the process."""
@@ -35,24 +35,24 @@ async def get_current_user(
     settings: Settings = Depends(get_settings),
 ) -> User:
     if credentials is None:
-        raise _unauthorized()
+        raise unauthorized()
 
     try:
         payload = decode_access_token(credentials.credentials, settings)
     except InvalidTokenError:
-        raise _unauthorized() from None
+        raise unauthorized() from None
 
     user_id = _user_id_from(payload["sub"])
     if user_id is None:
-        raise _unauthorized()
+        raise unauthorized()
     user = await user_repository.get_by_id(session, user_id)
     if user is None or not user.is_active:
-        raise _unauthorized()
+        raise unauthorized()
     # A token minted before the user's last password change carries an
     # older version and is rejected, which is what "changing your password
     # logs you out everywhere" means for a stateless token.
     if payload.get("ver") != user.token_version:
-        raise _unauthorized()
+        raise unauthorized()
     return user
 
 

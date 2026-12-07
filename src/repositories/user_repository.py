@@ -18,6 +18,13 @@ async def get_by_id(session: AsyncSession, user_id: int) -> User | None:
     return await session.get(User, user_id)
 
 
+async def get_by_id_fresh(session: AsyncSession, user_id: int) -> User | None:
+    """The user's latest committed state, without a lock. Unlike get_by_id,
+    it replaces a copy the session already holds (populate_existing)."""
+    result = await session.execute(select(User).where(User.id == user_id).execution_options(populate_existing=True))
+    return result.scalar_one_or_none()
+
+
 async def get_by_id_for_share(session: AsyncSession, user_id: int) -> User | None:
     """The user's latest committed state, with the row share-locked until
     the transaction ends, so no other transaction can change it meanwhile.
@@ -26,6 +33,23 @@ async def get_by_id_for_share(session: AsyncSession, user_id: int) -> User | Non
     returned as it was first loaded."""
     result = await session.execute(
         select(User).where(User.id == user_id).with_for_update(read=True).execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
+async def get_by_id_for_no_key_update(session: AsyncSession, user_id: int) -> User | None:
+    """The user's latest committed state, with the row locked against every
+    other change until the transaction ends. FOR NO KEY UPDATE rather than
+    FOR UPDATE, so rows that reference the user can still be written
+    meanwhile, because their foreign key checks take only KEY SHARE. A
+    FOR SHARE reader, such as a ticket assignment validating its agent,
+    still waits for the commit. It is only for a caller that changes no key
+    column. Changing email (a unique column) needs FOR UPDATE instead,
+    because upgrading the lock after taking this one is the ordering hazard
+    `docs/adr/0004-admin-removal-locking.md` warns about. populate_existing
+    replaces a copy the session already holds, as in get_by_id_for_share."""
+    result = await session.execute(
+        select(User).where(User.id == user_id).with_for_update(key_share=True).execution_options(populate_existing=True)
     )
     return result.scalar_one_or_none()
 
