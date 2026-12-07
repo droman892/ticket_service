@@ -30,18 +30,19 @@ class IncorrectPasswordError(Exception):
     pass
 
 
+class CredentialsRevokedError(Exception):
+    """The account changed while the request ran, in a way that stops the
+    caller's token from being accepted. A password change revokes it, and a
+    deactivation refuses it while the account stays inactive. The request
+    is answered as get_current_user would now answer it."""
+
+
 class LastAdminError(Exception):
     """The change would leave no active admin. There is no signup and no
     other way to create one, so user management would be locked for good."""
 
     def __init__(self) -> None:
         super().__init__("At least one active admin must remain")
-
-
-async def set_password(user: User, password: str) -> None:
-    """Hash a new password and apply it. Every password change goes through
-    here or, when the hash has to be computed earlier, apply_password_hash."""
-    apply_password_hash(user, await hash_password_async(password))
 
 
 def apply_password_hash(user: User, password_hash: str) -> None:
@@ -174,8 +175,39 @@ async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> Us
 
 
 async def change_own_password(session: AsyncSession, user: User, current_password: str, new_password: str) -> None:
-    if not await verify_password_async(current_password, user.password_hash):
-        raise IncorrectPasswordError()
+    # Both slow hashing steps run before any lock is taken, against the
+    # copy of the user loaded when the request began.
+    verified_hash = user.password_hash
+    verified_version = user.token_version
 
-    await set_password(user, new_password)
+    def unchanged_since_loaded(current: User | None) -> bool:
+        return (
+            current is not None
+            and current.is_active
+            and current.token_version == verified_version
+            and current.password_hash == verified_hash
+        )
+
+    if not await verify_password_async(current_password, verified_hash):
+        # The password was checked against the request-start copy. If the
+        # account has changed since, the caller may have sent the password
+        # that is current now, so "incorrect" would be the wrong answer.
+        if not unchanged_since_loaded(await user_repository.get_by_id_fresh(session, user.id)):
+            raise CredentialsRevokedError()
+        raise IncorrectPasswordError()
+    new_hash = await hash_password_async(new_password)
+
+    # A reset, an admin change or a deactivation may have committed while
+    # the hashes ran. Writing over a reset would let someone who knows the
+    # old password take back an account its owner has just reset. So the
+    # row is re-read and locked until the commit, and the change goes ahead
+    # only if the caller's token is still accepted against it and the
+    # password it verified is still the stored one. A change that arrives
+    # after this point waits for the commit and then applies on top.
+    locked = await user_repository.get_by_id_for_no_key_update(session, user.id)
+    if locked is None or not unchanged_since_loaded(locked):
+        await session.rollback()
+        raise CredentialsRevokedError()
+
+    apply_password_hash(locked, new_hash)
     await session.commit()
