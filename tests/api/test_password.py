@@ -242,6 +242,120 @@ async def test_requesting_a_new_code_invalidates_the_previous_one(
     assert fresh.status_code == 204
 
 
+async def test_an_admin_email_change_cancels_a_code_already_sent_to_the_old_address(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+    outbox: list[SentEmail],
+) -> None:
+    # The old inbox may be the reason the address is being replaced.
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", email="agent1@example.com", password="old-password")
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+
+    patched = await client.patch(f"/users/{agent.id}", json={"email": "new@example.com"}, headers=auth_headers(admin))
+    response = await client.post(
+        "/auth/password-reset/confirm", json={"code": _code_from(outbox[0]), "new_password": "attacker-password"}
+    )
+
+    assert patched.status_code == 200
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Invalid or expired reset code"}
+    assert await _login(client, "agent1", "old-password") == 200
+
+
+async def test_an_admin_password_change_cancels_a_code_already_sent(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+    outbox: list[SentEmail],
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", email="agent1@example.com")
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+
+    patched = await client.patch(
+        f"/users/{agent.id}", json={"password": "admin-set-password"}, headers=auth_headers(admin)
+    )
+    response = await client.post(
+        "/auth/password-reset/confirm", json={"code": _code_from(outbox[0]), "new_password": "attacker-password"}
+    )
+
+    assert patched.status_code == 200
+    assert response.status_code == 400
+    assert await _login(client, "agent1", "admin-set-password") == 200
+
+
+async def test_a_self_service_password_change_keeps_a_code_already_sent(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+    outbox: list[SentEmail],
+) -> None:
+    # Cancelling it would let whoever knows the old password block the
+    # owner's reset by changing the password again and again.
+    agent = await make_user(username="agent1", email="agent1@example.com", password="old-password")
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+
+    changed = await client.post(
+        "/auth/change-password",
+        json={"current_password": "old-password", "new_password": "new-password"},
+        headers=auth_headers(agent),
+    )
+    response = await client.post(
+        "/auth/password-reset/confirm", json={"code": _code_from(outbox[0]), "new_password": "reset-password"}
+    )
+
+    assert changed.status_code == 204
+    assert response.status_code == 204
+    assert await _login(client, "agent1", "reset-password") == 200
+
+
+async def test_deactivating_an_account_cancels_a_code_already_sent(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+    outbox: list[SentEmail],
+) -> None:
+    # Otherwise a code in a compromised inbox would work again as soon as
+    # the account was reactivated.
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", email="agent1@example.com", password="old-password")
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+
+    deactivated = await client.patch(f"/users/{agent.id}", json={"is_active": False}, headers=auth_headers(admin))
+    reactivated = await client.patch(f"/users/{agent.id}", json={"is_active": True}, headers=auth_headers(admin))
+    response = await client.post(
+        "/auth/password-reset/confirm", json={"code": _code_from(outbox[0]), "new_password": "attacker-password"}
+    )
+
+    assert deactivated.status_code == 200
+    assert reactivated.status_code == 200
+    assert response.status_code == 400
+    assert await _login(client, "agent1", "old-password") == 200
+
+
+async def test_an_admin_edit_that_changes_neither_email_nor_password_keeps_a_sent_code(
+    client: AsyncClient,
+    make_user: Callable[..., Awaitable[User]],
+    auth_headers: Callable[[User], dict[str, str]],
+    outbox: list[SentEmail],
+) -> None:
+    admin = await make_user(username="admin1", role=Role.ADMIN)
+    agent = await make_user(username="agent1", email="agent1@example.com")
+    await client.post("/auth/password-reset/request", json={"email": "agent1@example.com"})
+
+    patched = await client.patch(
+        f"/users/{agent.id}", json={"email": "agent1@example.com", "role": "agent"}, headers=auth_headers(admin)
+    )
+    response = await client.post(
+        "/auth/password-reset/confirm", json={"code": _code_from(outbox[0]), "new_password": "new-password"}
+    )
+
+    assert patched.status_code == 200
+    assert response.status_code == 204
+
+
 async def test_expired_reset_code_is_rejected(
     client: AsyncClient,
     db_session: AsyncSession,

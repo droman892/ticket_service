@@ -13,13 +13,15 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.config import get_settings
 from src.core.security import hash_password, verify_password
-from src.models import User
+from src.models import PasswordResetToken, User
+from src.repositories import password_reset_token_repository
 from src.schemas.user import UserUpdate
-from src.services import user_service
+from src.services import password_reset_service, user_service
 from src.services.password_reset_service import issue_reset_code, redeem_reset_code
 from src.services.user_service import (
     CredentialsRevokedError,
@@ -271,16 +273,44 @@ async def test_a_real_reset_confirm_that_arrives_after_the_lock_waits_and_then_w
     make_committed_user: Callable[..., Awaitable[User]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # A self-service change does not cancel the owner's emailed code.
+    # Otherwise whoever knows the old password could keep changing it and
+    # stop the owner from ever completing a reset.
     user = await make_committed_user(username="agent1", password="old-password")
     async with session_factory() as session:
         issued = await issue_reset_code(session, user.email, get_settings())
     assert issued is not None
+    # Hashed up front, as in the reset test above, so the confirm reaches
+    # the user row lock inside the window in which it must be seen waiting.
+    reset_hash = hash_password("reset-password")
+
+    async def precomputed_hash(_password: str) -> str:
+        return reset_hash
+
+    monkeypatch.setattr(password_reset_service, "hash_password_async", precomputed_hash)
+    # The confirm's own UPDATE would also wait for the change, so the
+    # outcome alone cannot show that the confirm waits at its user row
+    # lock. Recording whether the change had committed when the confirm
+    # went on to its codes can.
+    real_lock_codes = password_reset_token_repository.lock_unused_for_user
+    change_committed_before_codes: list[bool] = []
+
+    async def lock_codes_after_recording(session: AsyncSession, user_id: int) -> list[PasswordResetToken]:
+        # Read on the confirm's own connection, because opening another
+        # one can take longer than the window. Each statement sees the
+        # latest committed state under READ COMMITTED.
+        version = await session.scalar(select(User.token_version).where(User.id == user_id))
+        change_committed_before_codes.append(version == user.token_version + 1)
+        return await real_lock_codes(session, user_id)
+
+    monkeypatch.setattr(password_reset_token_repository, "lock_unused_for_user", lock_codes_after_recording)
 
     async def confirm(session: AsyncSession, _target: User) -> None:
         await redeem_reset_code(session, issued.code, "reset-password")
 
     stored = await _run_while_the_change_holds_its_lock(session_factory, monkeypatch, user, confirm)
 
+    assert change_committed_before_codes == [True]
     assert verify_password("reset-password", stored.password_hash)
     assert stored.token_version == user.token_version + 2
 

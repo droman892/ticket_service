@@ -37,15 +37,32 @@ async def issue_reset_code(session: AsyncSession, email: str, settings: Settings
     if user is None or not user.is_active:
         return None
 
+    # Only the newest code works (FR24), so concurrent requests for this
+    # account run one at a time. Two that both found no unused code would
+    # otherwise both store one. An admin email change, password change or
+    # deactivation takes the same lock, so they run one at a time with
+    # requests too.
+    await password_reset_token_repository.lock_reset_requests(session, user.id)
+    # The account is read again once that lock is held, so the checks below
+    # see any admin change that committed before this request got the lock.
+    # Otherwise a deactivation or an email change that committed after the
+    # lookup would not stop a code going to the account or the replaced
+    # address. KEY SHARE is the lock the new code's foreign key check would
+    # take anyway. It does not wait on self-service password changes or
+    # assignments, which take no reset lock. Only real accounts would wait
+    # on such a lock, which would let response times reveal which
+    # addresses are registered.
+    locked = await user_repository.get_by_id_for_key_share(session, user.id)
+    if locked is None or not locked.is_active or locked.email != email:
+        await session.rollback()
+        return None
+
+    # An older email sitting in an inbox stops being useful the moment a
+    # new one is requested. The codes are locked in the same id order a
+    # confirm locks them, so the two cannot deadlock.
+    await password_reset_token_repository.cancel_unused(session, user.id, datetime.now(UTC))
+    # Taken after the waits above, so the code's lifetime starts now.
     now = datetime.now(UTC)
-    # Only the newest code works. An older email sitting in an inbox
-    # stops being useful the moment a new one is requested. The old codes
-    # are locked in the same order a confirm locks them, so the two cannot
-    # deadlock. The user row is deliberately not locked against password
-    # changes or assignments. Only real accounts would wait on that lock,
-    # which would let response times reveal which addresses are registered.
-    await password_reset_token_repository.lock_unused_for_user(session, user.id)
-    await password_reset_token_repository.mark_all_unused_as_used(session, user.id, now)
 
     code = secrets.token_urlsafe(32)
     session.add(
@@ -56,7 +73,7 @@ async def issue_reset_code(session: AsyncSession, email: str, settings: Settings
         )
     )
     await session.commit()
-    return IssuedResetCode(email=user.email, code=code)
+    return IssuedResetCode(email=locked.email, code=code)
 
 
 def _usable(token: PasswordResetToken | None) -> TypeGuard[PasswordResetToken]:

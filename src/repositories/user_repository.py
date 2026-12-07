@@ -54,6 +54,21 @@ async def get_by_id_for_no_key_update(session: AsyncSession, user_id: int) -> Us
     return result.scalar_one_or_none()
 
 
+async def get_by_id_for_key_share(session: AsyncSession, user_id: int) -> User | None:
+    """The user's latest committed state, with FOR KEY SHARE held until the
+    transaction ends. That is the lock a foreign key check on an inserted
+    row takes anyway. It waits only for a change to a key column (email),
+    never for a password change, a deactivation or an assignment.
+    populate_existing replaces a copy the session already holds."""
+    result = await session.execute(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update(read=True, key_share=True)
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
 async def list_all(session: AsyncSession) -> list[User]:
     result = await session.execute(select(User).order_by(User.id))
     return list(result.scalars().all())
