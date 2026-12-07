@@ -1,9 +1,11 @@
+from datetime import UTC, datetime
+
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction
 
 from ..core.security import hash_password_async, verify_password_async
 from ..models import Role, User
-from ..repositories import user_repository
+from ..repositories import password_reset_token_repository, user_repository
 from ..schemas.user import UserCreate, UserUpdate
 from .db_errors import constraint_name
 
@@ -95,7 +97,7 @@ async def create_user(session: AsyncSession, data: UserCreate) -> User:
     return user
 
 
-async def _ensure_an_admin_remains(session: AsyncSession, user: User, data: UserUpdate) -> None:
+async def _ensure_an_admin_remains(session: AsyncSession, user: User, data: UserUpdate, changes_email: bool) -> None:
     if data.is_active is not False and data.role in (None, Role.ADMIN):
         # A promotion, reactivation or no-op can only add admins, whatever
         # the target's current state, so it needs no admin locks.
@@ -110,7 +112,8 @@ async def _ensure_an_admin_remains(session: AsyncSession, user: User, data: User
     # role and is_active and still lets other transactions insert rows that
     # reference this user (a ticket decision's foreign key check holds a key
     # share lock on the user). email has a unique index, which PostgreSQL
-    # treats as a key, so changing it needs FOR UPDATE, and that waits for
+    # treats as a key, so changing it (changes_email, decided by update_user
+    # on the locked row) needs FOR UPDATE, and that waits for
     # every key share holder. Taking the weaker lock here would move that
     # wait into the UPDATE, after the removal lock below, where its holder
     # must not wait on any row lock. The refresh expires the target's
@@ -118,7 +121,7 @@ async def _ensure_an_admin_remains(session: AsyncSession, user: User, data: User
     # would be silently discarded. That flush can hit a unique index like
     # update_user's own, so it fails the same way.
     await _flush(session)
-    lock_mode: dict[str, bool] | bool = True if data.email is not None else {"key_share": True}
+    lock_mode: dict[str, bool] | bool = True if changes_email else {"key_share": True}
     await session.refresh(user, with_for_update=lock_mode)
 
     removes_admin = (
@@ -155,8 +158,65 @@ async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> Us
     # other admin removal wait. Applied after it with the other fields.
     password_hash = await hash_password_async(data.password) if data.password is not None else None
 
-    # Checked before any field is applied, so a refused update changes nothing.
-    await _ensure_an_admin_remains(session, user, data)
+    cancellation: AsyncSessionTransaction | None = None
+    changes_email = False
+    if data.email is not None or password_hash is not None or data.is_active is False:
+        # A reset code already emailed must stop working when the address
+        # it went to is replaced, when an admin sets the password or when
+        # the account is deactivated, because the old inbox may be the very
+        # thing that was compromised. A deactivation that left the code
+        # alone would let it work again after a reactivation. The codes
+        # are cancelled here, before the admin check, because that check
+        # may take the admin removal lock, whose holder must take no
+        # further row locks. The user row comes first, as on every path
+        # that locks this account's codes, in the mode this update's own
+        # UPDATE needs (see _ensure_an_admin_remains), which is FOR UPDATE
+        # only for an email change and FOR NO KEY UPDATE for a password or
+        # activation change, since neither is a key column.
+        #
+        # Before the user row, this takes the per-account lock that reset
+        # requests take. A request's KEY SHARE does not wait for a password
+        # change or a deactivation, so without it a request could store a
+        # code this change never sees and commit it first. A request that
+        # waits here sees the committed change afterwards and issues no
+        # code to a deactivated account or a replaced address. The lock
+        # comes first because a request holds it while it waits for KEY
+        # SHARE, which an email change's FOR UPDATE blocks. The full order
+        # is the reset request lock, the user row, the codes in id order and
+        # then the admin removal lock. It is taken whenever an email is
+        # given, even an unchanged one, because only the locked row can
+        # tell whether it really changes.
+        await password_reset_token_repository.lock_reset_requests(session, user.id)
+        # FOR UPDATE only when the email differs from the copy the caller
+        # loaded, so an unchanged address does not wait for every insert
+        # that references this user. The locked row decides, and if another
+        # change replaced the address in between, the lock is strengthened
+        # here, still before the admin removal lock.
+        might_change_email = data.email is not None and data.email != user.email
+        # Flushed first because the refresh discards unflushed changes.
+        await _flush(session)
+        await session.refresh(user, with_for_update=True if might_change_email else {"key_share": True})
+        changes_email = data.email is not None and data.email != user.email
+        if changes_email and not might_change_email:
+            await session.refresh(user, with_for_update=True)
+        deactivates = data.is_active is False and user.is_active
+        if password_hash is not None or changes_email or deactivates:
+            # Inside a savepoint, so a refusal below can undo exactly this.
+            cancellation = await session.begin_nested()
+            await password_reset_token_repository.cancel_unused(session, user.id, datetime.now(UTC))
+
+    # Checked before any field is applied, so a refused update changes
+    # nothing. The codes are already cancelled by then, so a refusal rolls
+    # that back too. Only the savepoint is rolled back, not the caller's
+    # whole transaction, so this update undoes nothing but its own work.
+    try:
+        await _ensure_an_admin_remains(session, user, data, changes_email)
+    except LastAdminError:
+        if cancellation is not None:
+            await cancellation.rollback()
+        raise
+    if cancellation is not None:
+        await cancellation.commit()
 
     if data.email is not None:
         user.email = data.email
@@ -209,5 +269,9 @@ async def change_own_password(session: AsyncSession, user: User, current_passwor
         await session.rollback()
         raise CredentialsRevokedError()
 
+    # Unused reset codes are deliberately left alone. Cancelling them would
+    # let whoever knows the old password keep changing it and stop the
+    # owner from ever completing a reset. It would protect nothing either
+    # because whoever controls the inbox can request a new code anyway.
     apply_password_hash(locked, new_hash)
     await session.commit()
