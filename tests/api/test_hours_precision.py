@@ -86,6 +86,21 @@ async def test_a_very_long_hours_filter_is_rejected(
     assert response.json()["errors"] == [{**TOO_MANY_DIGITS, "location": "query"}]
 
 
+async def test_an_hours_filter_off_a_half_hour_step_is_rejected_not_an_empty_page(
+    client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
+) -> None:
+    # FR11: the filter follows the ticket hours rules, so a value no ticket
+    # could ever hold is a caller's mistake worth reporting.
+    agent = await make_user(username="agent1")
+
+    response = await client.get("/tickets", params={"hours": "1.3"}, headers=auth_headers(agent))
+
+    assert response.status_code == 422
+    assert response.json()["errors"] == [
+        {"field": "hours", "location": "query", "message": "hours must be in increments of 0.5"}
+    ]
+
+
 async def test_a_very_long_hours_value_in_an_import_row_is_rejected(
     client: AsyncClient, make_user: Callable[..., Awaitable[User]], auth_headers: Callable[[User], dict[str, str]]
 ) -> None:

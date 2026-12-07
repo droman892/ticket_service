@@ -193,6 +193,10 @@ Requires the Postgres container to be running (`docker compose up -d db`) — th
 .venv\Scripts\python -m mypy
 ```
 
+The test database is shared, so a session takes a PostgreSQL advisory lock before migrating it. A second `pytest` run started at the same time prints "waiting for another test run to release the test database" and waits up to 300 seconds, then fails with a message naming the lock.
+
+The commit that reformatted the code with `ruff format` is listed in `.git-blame-ignore-revs`. GitHub applies it automatically, and a local `git blame` applies it after `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
+
 ### Quality gates
 
 Every gate lives once in `scripts/repo_checks.py`. The Git hooks and GitHub Actions (`.github/workflows/ci.yml`) both call it, so a commit meets the same rules on a laptop as on GitHub. Run any gate by hand with `.venv\Scripts\python scripts/repo_checks.py <gate>`.

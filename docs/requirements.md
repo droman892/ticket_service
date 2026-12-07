@@ -1,6 +1,6 @@
 # Requirements — ticket_service
 
-Status: locked. The implementation follows this specification. Revised 2026-11-15 for the expanded ticket lifecycle and the CSV import modes (see `docs/adr/0003-expanded-ticket-lifecycle.md`).
+Status: locked. The implementation follows this specification. Revised 2026-11-15 for the expanded ticket lifecycle and the CSV import modes (see `docs/adr/0003-expanded-ticket-lifecycle.md`). Revised 2026-12-06 for the request body limit, the hours digit cap, the health check and admin-removal locking (see `docs/adr/0004-admin-removal-locking.md`).
 
 ## Decisions already locked in
 
@@ -8,7 +8,7 @@ Status: locked. The implementation follows this specification. Revised 2026-11-1
 - Tickets have an `assigned_agent_id`. An agent may only edit tickets assigned to them; an admin may edit or reassign any ticket.
 - `tickets.id` is a surrogate primary key (DB-generated). `ticket_id` (the 9-digit business identifier from csv_extractor) is a separate unique, indexed column.
 - CSV bulk import has two modes. In `create` mode (the default), a row whose `ticket_id` already exists is skipped and reported, and the existing row is never overwritten. In `update` mode, such a row overwrites the existing ticket, but only where the ticket lifecycle allows the row's status.
-- Ticket fields carried over from csv_extractor: `ticket_id`, `customer`, `priority`, `status`, `hours` — same validation rules as `csv_extractor/src/processing/rules.py` (9-digit ticket_id, customer up to 30 chars, priority in low/medium/high, hours 0.5–40 in steps of 0.5). Status is the exception, because this service has its own lifecycle (see "Ticket lifecycle") and no longer uses csv_extractor's three values.
+- Ticket fields carried over from csv_extractor: `ticket_id`, `customer`, `priority`, `status`, `hours` — same validation rules as `csv_extractor/src/processing/rules.py` (9-digit ticket_id, customer up to 30 chars, priority in low/medium/high, hours 0.5–40 in steps of 0.5, with at most 8 significant digits). Status is the exception, because this service has its own lifecycle (see "Ticket lifecycle") and no longer uses csv_extractor's three values.
 - Create/update responses return the full ticket object (not just an id).
 - CSV import is admin-only.
 - A ticket can be created unassigned (`assigned_agent_id = null`); assignment can happen later via an admin update.
@@ -16,7 +16,7 @@ Status: locked. The implementation follows this specification. Revised 2026-11-1
 - Once a ticket is `closed`, it is 100% immutable — no field, including `assigned_agent_id`, can change again, for anyone, including admins.
 - Bearer tokens expire after a fixed 60-minute TTL; there is no refresh-token flow in v1 — re-login on expiry.
 - CSV import file size cap is 5 MB.
-- Every other request body is capped at 1 MB, before authentication. A larger body fails `413` and the connection is closed, so no route can be made to read an arbitrarily large body.
+- Every other request body is capped at 1 MB, before authentication. A route that reads a larger body fails `413` and the connection is closed. A route that never reads its body (`GET /health`, a 404, a 405) answers normally, and closes the connection instead of reading the unread body, so no route can be made to read an arbitrarily large body.
 - Users (agents and admins) can never be deleted, only deactivated/reactivated — no delete endpoint exists for users in v1.
 - A deactivated agent's tickets stay assigned to them (frozen, not auto-reassigned) until an admin manually reassigns them.
 
@@ -94,7 +94,7 @@ Status: locked. The implementation follows this specification. Revised 2026-11-1
 8. `PATCH /tickets/{id}` attempting a disallowed status transition (see lifecycle) fails `409`.
 9. `PATCH /tickets/{id}` on a `closed` ticket, by anyone, for any field, fails `409` — closed tickets have no admin override.
 10. Successful `POST`/`PATCH` returns the full ticket object, `200`/`201`.
-11. `GET /tickets` supports filtering and sorting on every column except `id` (`ticket_id`, `customer`, `priority`, `status`, `hours`, `assigned_agent_id`, timestamps).
+11. `GET /tickets` supports filtering and sorting on every column except `id` (`ticket_id`, `customer`, `priority`, `status`, `hours`, `assigned_agent_id`, timestamps). The `hours` filter uses the same rules as ticket hours, so a value outside 0.5–40, off a 0.5 step or over 8 significant digits fails `422` rather than returning an empty page.
 12. `GET /tickets` pagination defaults to page size 30, accepts a `page_size` up to 100; a `page_size` above 100 fails `422` (not silently clamped, so a caller's bug is visible).
 
 ### Import
@@ -111,7 +111,7 @@ Status: locked. The implementation follows this specification. Revised 2026-11-1
 
 ### Users
 18. `POST /users` (admin-only) creates a user with username, password, role; fails `409` on duplicate username or email. `email` is required, stored lowercased, and unique regardless of case. `GET /users` (admin-only) lists every account, including deactivated ones, ordered by `id` and without pagination, since a support team's user count stays small.
-19. `PATCH /users/{id}` (admin-only) can change role or deactivate/reactivate a user. There is no `DELETE /users/{id}` endpoint — accounts are deactivated, never removed, so ticket history always resolves to a real (if inactive) account.
+19. `PATCH /users/{id}` (admin-only) can change role or deactivate/reactivate a user. There is no `DELETE /users/{id}` endpoint — accounts are deactivated, never removed, so ticket history always resolves to a real (if inactive) account. A change that would leave no active admin (demoting or deactivating the last one) fails `409`, including when two such changes race (see `docs/adr/0004-admin-removal-locking.md`).
 20. A deactivated user's login attempt fails `401` (same generic message as bad credentials, not "account disabled" — avoid confirming account existence/state to a caller who may not still be authorized).
 21. A deactivated agent's existing tickets are **not** reassigned automatically; they remain assigned to that agent (queryable, visible in summaries) but are effectively frozen since the agent can no longer log in to edit them — an admin can still reassign or edit them (see §2 use case 7).
 

@@ -34,5 +34,6 @@ Three alternatives were rejected.
 ## Consequences
 
 - Agent edits and ticket decisions no longer wait on admin removals. Admin removals run one at a time, which is fine for an operation this rare.
+- Assigning a ticket takes `FOR SHARE` on the assigned agent's row, so a deactivation that is about to commit cannot be missed. That agent's own deactivation, role, email or password change waits for any assignment in flight, and a steady stream of overlapping assignments to one agent could delay it. Assignment transactions are short and never wait on the advisory lock, so this adds no lock cycle.
 - The advisory key `0x746B745F61646D6E` ("tkt_admn" in ASCII) must not be reused by anything else on the same database.
 - The design depends on READ COMMITTED and on the rule that the advisory lock holder takes no further row locks and waits only on transactions that never take the advisory lock. Both are stated in code comments next to the lock and covered by tests in `tests/concurrency/test_admin_removal_locks.py`.
