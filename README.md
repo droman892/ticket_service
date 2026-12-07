@@ -231,7 +231,3 @@ Dependencies are checked against the PyPI and OSV advisory databases with `pip-a
 `GET /health` is unauthenticated and each call briefly takes a connection from the database pool, so in production it should be rate-limited or reachable only from the internal network, enforced at the reverse proxy.
 
 No frontend and no cloud deployment. The first admin is created with a one-off command rather than a dedicated CLI. `GET /users` returns every account without pagination, which suits a support team's size but would need paging for a much larger user base. Login and reset requests are not rate limited, so repeated reset requests can flood a user's inbox, although each new code cancels the previous one. Reset emails carry a code to submit through the API rather than a link, because there is no frontend for a link to open. See `docs/requirements.md` §6 for the full list of non-goals.
-
-## Lessons learned
-
-TBD — will be filled in as the project progresses.
