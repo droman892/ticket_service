@@ -190,16 +190,22 @@ async def _send_413(exceeded: BodyLimit, scope: Scope, receive: Receive, send: S
 
 
 def _caused_by_limit(exc: BaseException) -> bool:
-    """Whether the exception is the limit's own, directly or as the cause or
+    """Whether the exception is the limit's own, directly, as the cause or
     context of what the app raised instead (FastAPI, for example, re-raises a
-    failed body read as its own error)."""
+    failed body read as its own error), or inside an exception group that a
+    task group raised."""
     seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
+    pending: list[BaseException] = [exc]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
         if isinstance(current, _BodyTooLarge):
             return True
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        pending.extend(linked for linked in (current.__cause__, current.__context__) if linked is not None)
     return False
 
 

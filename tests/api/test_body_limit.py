@@ -427,6 +427,30 @@ async def test_an_unrelated_error_after_the_limit_was_passed_still_propagates_af
     assert [message.get("status") for message in sent if message["type"] == "http.response.start"] == [413]
 
 
+async def test_the_limit_error_is_recognised_inside_an_exception_group() -> None:
+    # Task-group code (a streaming response, a future body path) wraps the
+    # read error in an ExceptionGroup. An ordinary oversized upload must
+    # still end as a plain 413, not as a logged server error.
+    sent: list[Message] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        # A task group collects errors from child tasks, so the group it
+        # raises has the limit error only in .exceptions, with no context.
+        child_errors: list[Exception] = []
+        try:
+            await receive()
+        except _BodyTooLarge as exc:
+            child_errors.append(exc)
+        raise ExceptionGroup("task group", child_errors)
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await BodySizeLimit(app, default=SMALL)(_scope(content_length=100), _chunked_receive([], []), send)
+
+    assert [message.get("status") for message in sent if message["type"] == "http.response.start"] == [413]
+
+
 async def test_an_error_after_the_response_started_propagates_even_once_the_limit_was_passed() -> None:
     # The status line is already out, so a 413 can no longer replace it.
     # Swallowing the error would leave the client with a truncated response
