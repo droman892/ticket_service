@@ -65,7 +65,9 @@ def _migrate(url: str) -> None:
     from alembic import command
 
     config = Config(str(ROOT / "alembic.ini"))
-    config.set_main_option("sqlalchemy.url", url)
+    # Escaped for configparser, where "%" starts an interpolation, as
+    # alembic/env.py does.
+    config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
     command.upgrade(config, "head")
 
 
@@ -138,14 +140,22 @@ def _percentile(samples: list[float], pct: float) -> float:
 
 async def _run(url: str, requests: int, agent_ids: list[int], import_rows: int) -> int:
     # The app's engine reads DATABASE_URL when src.db is first imported.
+    # main() already read and cached the settings, so the cache is cleared
+    # before src.main (and with it src.db) is imported. Otherwise the engine
+    # is built from the cached dev URL, and every request fails with a 401
+    # because the benchmark's users only exist in the bench database.
     os.environ["DATABASE_URL"] = url
+    from src.config import get_settings
+
+    get_settings.cache_clear()
+
     from httpx import ASGITransport, AsyncClient
 
-    from src.config import get_settings
     from src.core.security import create_access_token
     from src.main import app
 
-    get_settings.cache_clear()
+    if get_settings().database_url != url:
+        raise SystemExit("refusing to run: the app would benchmark a different database than the one seeded")
     token = create_access_token(user_id=agent_ids[0], role="agent", token_version=0, settings=get_settings())
     headers = {"Authorization": f"Bearer {token}"}
     queries = _listing_queries(agent_ids)

@@ -38,8 +38,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from .errors import server_error_response
 
 
 @dataclass(frozen=True)
@@ -165,14 +167,12 @@ class BodySizeLimit:
                     # through the outer send instead, which tells Starlette a
                     # response has started, so it sends nothing more and
                     # still re-raises for the server to log. The body is the
-                    # same plain text Starlette sends and never a traceback.
-                    # The original error is the one re-raised even if this
-                    # send fails, so the log names the real cause. An app-level
-                    # 500 handler or debug page is bypassed for these requests
-                    # only, and the app registers neither.
-                    server_error = PlainTextResponse(
-                        "Internal Server Error", status_code=500, headers={"connection": "close"}
-                    )
+                    # same JSON the app's 500 handler sends and never a
+                    # traceback. The original error is the one re-raised even
+                    # if this send fails, so the log names the real cause.
+                    # The app's 500 handler is skipped for these requests only.
+                    server_error = server_error_response()
+                    server_error.headers["connection"] = "close"
                     with contextlib.suppress(Exception):
                         await server_error(scope, receive, send)
                 raise

@@ -1,0 +1,66 @@
+# Render Blueprint for the no-cost deployment: the API as a free Docker web
+# service, with its database on Neon's free plan. render.production.yaml is
+# the paid version of the same app. ADR 0005 compares them, and README.md
+# has the steps for both.
+#
+# No secret is written here. Render generates JWT_SECRET and asks for
+# DATABASE_URL and the SMTP values once, when the Blueprint is first created.
+
+services:
+  - type: web
+    name: ticket-service
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    # Free: 0.1 CPU and 512 MB. It spins down after 15 minutes without
+    # traffic and takes about a minute to wake.
+    plan: free
+    region: oregon
+    # The free plan has no pre-deploy command, so this deployment migrates
+    # every time the container starts, before the server listens. Render
+    # sends traffic only once /health answers, so a failed migration keeps
+    # the new version from taking over. The image's own CMD only serves, and
+    # render.production.yaml keeps it. Written in the form Render's Docker
+    # docs give for "migrate, then start".
+    dockerCommand: /bin/sh -c python -m alembic upgrade head && exec uvicorn src.main:app --host 0.0.0.0 --port ${PORT:-10000}
+    # Render routes traffic to a new deploy only once this returns 2xx. The
+    # app's /health also runs a query, so a deploy that cannot reach the
+    # database never takes over from the one that can.
+    healthCheckPath: /health
+    # Deploy a push to the branch only after its CI checks pass.
+    autoDeployTrigger: checksPass
+    envVars:
+      # Neon's direct connection string (the host without "-pooler"), with
+      # its ?sslmode=require&channel_binding=require left on. src/config.py
+      # turns that into a verified TLS connection for asyncpg.
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        # A random 256-bit value, base64-encoded to 44 characters, which
+        # passes the app's 32-character minimum. Generated once and kept.
+        generateValue: true
+      - key: LOG_LEVEL
+        value: INFO
+      # Uvicorn reads this. The connection comes from Render's proxy, whose
+      # addresses are not published, so every peer is trusted and the
+      # client address is the leftmost X-Forwarded-For entry, which Render
+      # says is the real client. Without it, every request would share the
+      # proxy's address and one per-IP rate limit. ADR 0006 explains why
+      # the per-IP limits still cannot be fully trusted.
+      - key: FORWARDED_ALLOW_IPS
+        value: "*"
+      # Mail for password reset codes. Free web services cannot connect out
+      # on ports 25, 465 or 587, so the provider must accept STARTTLS on
+      # another port. Brevo's relay accepts 2525.
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "2525"
+      - key: SMTP_FROM
+        sync: false
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_STARTTLS
+        value: "true"
