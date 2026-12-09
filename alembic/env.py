@@ -6,7 +6,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
-from src.config import get_settings
+from src.config import database_connect_args, get_settings
 from src.models import Base
 
 # this is the Alembic Config object, which provides
@@ -26,7 +26,10 @@ target_metadata = Base.metadata
 # unless a caller already set one (e.g. tests pointing this at the test
 # database), in which case that takes priority.
 if not config.get_main_option("sqlalchemy.url"):
-    config.set_main_option("sqlalchemy.url", get_settings().database_url)
+    # The option is stored in a configparser section, where "%" starts an
+    # interpolation, so a password containing one would stop the migration
+    # with an error that quotes the URL. Doubling it stores a literal "%".
+    config.set_main_option("sqlalchemy.url", get_settings().database_url.replace("%", "%%"))
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
@@ -52,6 +55,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        compare_server_default=True,
     )
 
     with context.begin_transaction():
@@ -59,7 +63,11 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        compare_server_default=True,
+    )
 
     with context.begin_transaction():
         context.run_migrations()
@@ -71,10 +79,13 @@ async def run_async_migrations() -> None:
 
     """
 
+    # The same TLS arguments as the app's engine (src/db.py), so a URL that
+    # asks for a verified certificate gets one here too.
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=database_connect_args(config.get_main_option("sqlalchemy.url") or ""),
     )
 
     async with connectable.connect() as connection:

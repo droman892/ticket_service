@@ -1,0 +1,82 @@
+# Render Blueprint for the production deployment on paid plans: the API as
+# a Docker web service plus a private Render Postgres database. render.yaml
+# is the free version of the same app. Choose this file as the Blueprint
+# Path when creating the Blueprint. ADR 0005 compares the two, and
+# README.md has the steps.
+#
+# No secret is written here. Render generates JWT_SECRET, builds
+# DATABASE_URL from the database, and asks for the SMTP values once, when
+# the Blueprint is first created.
+
+services:
+  - type: web
+    name: ticket-service-production
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    # Starter (0.5 CPU, 512 MB). Always on, with a pre-deploy command and a
+    # shell. One instance only, because the rate-limit counters live in
+    # process memory (ADR 0006), and a second instance would double every
+    # limit.
+    plan: 0.5c-512mb
+    numInstances: 1
+    region: oregon
+    # No dockerCommand, so the image's CMD serves and nothing migrates at
+    # start. Render routes traffic to a new deploy only once this returns
+    # 2xx, and /health runs a query.
+    healthCheckPath: /health
+    # Runs on its own instance after the image is built and before the new
+    # version starts. If a migration fails, the deploy fails and the previous
+    # version keeps serving.
+    preDeployCommand: python -m alembic upgrade head
+    # Deploy a push to the branch only after its CI checks pass.
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: ticket-service-production-db
+          # postgresql:// on the private network. src/config.py switches it
+          # to the asyncpg driver.
+          property: connectionString
+      - key: JWT_SECRET
+        # A random 256-bit value, base64-encoded to 44 characters, which
+        # passes the app's 32-character minimum. Generated once and kept.
+        generateValue: true
+      - key: LOG_LEVEL
+        value: INFO
+      # See render.yaml and ADR 0006.
+      - key: FORWARDED_ALLOW_IPS
+        value: "*"
+      # A real mail provider for password reset codes. Paid instances can
+      # use the usual STARTTLS port, 587. All five are needed, because an
+      # empty SMTP_PORT stops the app at startup.
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_STARTTLS
+        value: "true"
+
+databases:
+  - name: ticket-service-production-db
+    # Basic-256mb. Render's free database is deleted 30 days after creation
+    # and has no backups.
+    plan: 0.1c-256mb
+    # Render's default region, oregon, the same as the web service.
+    databaseName: ticket_service
+    user: ticket_service
+    # The version the local docker-compose.yml database runs.
+    postgresMajorVersion: "16"
+    # Storage is billed per GB, separately from the plan. 1 GB holds this
+    # app's data many times over, and it can be raised later but never
+    # lowered.
+    diskSizeGB: 1
+    # No connections from the public internet. The web service reaches the
+    # database over Render's private network.
+    ipAllowList: []

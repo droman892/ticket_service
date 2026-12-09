@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings, get_settings
 from ..core.email import EmailSender, send_email
+from ..core.logging import bind_user
 from ..core.security import decode_access_token
 from ..db import get_session
 from ..models import Role, User
@@ -53,6 +54,7 @@ async def get_current_user(
     # logs you out everywhere" means for a stateless token.
     if payload.get("ver") != user.token_version:
         raise unauthorized()
+    bind_user(user.id, user.role.value)
     return user
 
 

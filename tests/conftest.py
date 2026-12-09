@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from alembic import command
 from src.api.deps import get_email_sender
+from src.api.rate_limit import RateLimits
 from src.config import get_settings
 from src.core import security
 from src.core.security import create_access_token, hash_password
@@ -23,7 +24,8 @@ from src.models import Role, User
 
 def _alembic_config(database_url: str) -> Config:
     config = Config("alembic.ini")
-    config.set_main_option("sqlalchemy.url", database_url)
+    # Escaped for configparser, as alembic/env.py does.
+    config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
     return config
 
 
@@ -93,6 +95,10 @@ def test_db_lock(pytestconfig: pytest.Config) -> Iterator[None]:
     is accepted, because this guards against accidental overlap, not a
     hostile second run.
     """
+    if not get_settings().test_database_url:
+        # The setting is optional for the app, so a missing one is caught
+        # here with a clear message instead of an obscure URL parse error.
+        pytest.fail("TEST_DATABASE_URL is not set. See .env.example.", pytrace=False)
     url = make_url(get_settings().test_database_url).set(drivername="postgresql")
     loop = asyncio.new_event_loop()
     try:
@@ -137,6 +143,14 @@ def apply_migrations(test_db_lock: None) -> Iterator[None]:
     command.upgrade(config, "head")
     yield
     command.downgrade(config, "base")
+
+
+@pytest.fixture(autouse=True)
+def fresh_rate_limits() -> None:
+    """New, empty limiters with the default limits for every test. The
+    limiters live on the app for the whole process, so without this one
+    test's login attempts would count against the next test's."""
+    app.state.rate_limits = RateLimits.from_settings(get_settings())
 
 
 @pytest_asyncio.fixture

@@ -8,6 +8,7 @@ SMTP password to the log.
 
 import logging
 import smtplib
+import ssl
 from email.message import EmailMessage
 from types import TracebackType
 from typing import Any
@@ -50,7 +51,8 @@ class FakeSMTP:
     ) -> None:
         self.closed = True
 
-    def starttls(self) -> None:
+    def starttls(self, context: ssl.SSLContext | None = None) -> None:
+        self.tls_context = context
         self._step("starttls")
 
     def login(self, user: str, password: str) -> None:
@@ -98,6 +100,20 @@ def test_starttls_comes_before_login_and_login_before_the_send(monkeypatch: pyte
 
     (smtp,) = FakeSMTP.instances
     assert smtp.calls == [("connect", ()), ("starttls", ()), ("login", ("mailer", PASSWORD)), ("send_message", ())]
+
+
+def test_starttls_verifies_the_server_certificate_and_host_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Without a context, smtplib's STARTTLS checks neither the certificate
+    # nor the host name, so anyone in the network path could read the SMTP
+    # password and every reset code.
+    _install(monkeypatch)
+
+    send_email(_settings(smtp_starttls=True, smtp_username="mailer", smtp_password=PASSWORD), "u@test", "S", BODY)
+
+    context = FakeSMTP.instances[0].tls_context
+    assert context is not None
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
 
 
 @pytest.mark.parametrize(("username", "password"), [("mailer", None), (None, PASSWORD), ("mailer", "")])
