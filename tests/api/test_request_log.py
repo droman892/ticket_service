@@ -152,7 +152,8 @@ async def test_an_import_logs_its_row_counts(
     }
     assert line["request_id"] == response.headers["x-request-id"]
     # Row errors quote values from the file, so they stay out of the log.
-    assert "bad" not in json.dumps(line)
+    # The random hex request ID is left out because it can contain "bad".
+    assert "bad" not in json.dumps({key: value for key, value in line.items() if key != "request_id"})
 
 
 async def test_an_unhandled_error_is_a_json_500_whose_request_id_finds_the_logged_traceback(
