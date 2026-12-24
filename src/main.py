@@ -4,8 +4,10 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 
+from .api.agents import router as agents_router
 from .api.auth import router as auth_router
 from .api.body_limit import BodySizeLimit
+from .api.cors import allow_origins
 from .api.deps import reject_nul_in_url
 from .api.errors import (
     VALIDATION_RESPONSE,
@@ -38,6 +40,9 @@ app.state.rate_limits = RateLimits.from_settings(get_settings())
 # Every route gets the default body limit. A route that needs more, such as
 # the CSV import, declares it with @body_limit (src/api/body_limit.py).
 app.add_middleware(BodySizeLimit)
+# Outside the body limit, so a browser can read its 413 too. Inside the
+# request log, so preflight requests are logged like any other.
+allow_origins(app, get_settings().cors_origins)
 # Added last, so it is the outermost middleware the app adds, and its status
 # and timing cover everything inside it, the body limit included.
 app.add_middleware(RequestLog)
@@ -49,4 +54,5 @@ app.add_exception_handler(Exception, server_error_handler)
 app.include_router(health_router, responses=VALIDATION_RESPONSE)
 app.include_router(auth_router, responses=VALIDATION_RESPONSE)
 app.include_router(users_router, responses=VALIDATION_RESPONSE)
+app.include_router(agents_router, responses=VALIDATION_RESPONSE)
 app.include_router(tickets_router, responses=VALIDATION_RESPONSE)

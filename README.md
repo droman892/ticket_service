@@ -70,6 +70,10 @@ A hosted help desk is the better choice for a team that wants email intake, a cu
 - There is no delete endpoint. Accounts are deactivated, never removed.
 - The last active admin cannot be deactivated or demoted.
 
+**Agent names (any logged-in user)**
+
+- `GET /agents` returns the id, username and active state of every agent, so a client can show who a ticket belongs to. Email addresses stay admin-only.
+
 **Tickets**
 
 - `POST /tickets`, `GET /tickets/{id}` and `PATCH /tickets/{id}`, with ownership and lifecycle rules.
@@ -93,6 +97,7 @@ A hosted help desk is the better choice for a team that wants email intake, a cu
 
 - An unauthenticated `GET /health` for container healthchecks and uptime monitors.
 - One structured JSON log line per request.
+- Browser access for the websites listed in `CORS_ALLOWED_ORIGINS`, and none by default.
 - A command that creates the first admin.
 - A Docker image.
 

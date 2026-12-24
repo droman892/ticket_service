@@ -1,6 +1,7 @@
 import ssl
 from functools import lru_cache
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -19,6 +20,34 @@ def _valid_rate_limit(value: str) -> str:
 
 
 RateLimitText = Annotated[str, AfterValidator(_valid_rate_limit)]
+
+
+def _split_origins(value: str) -> list[str]:
+    return [origin.strip() for origin in value.split(",") if origin.strip()]
+
+
+def _valid_origins(value: str) -> str:
+    """Each entry must be exactly what a browser sends in its Origin header,
+    because the comparison is on the whole text. A trailing slash or a path
+    would match nothing, and the mistake would only show up in a browser."""
+    for origin in _split_origins(value):
+        try:
+            parsed = urlsplit(origin)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"{origin!r} is not a valid address") from exc
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or "*" in origin:
+            raise ValueError(f"{origin!r} must be one full address such as https://portal.example.com")
+        if parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1"):
+            raise ValueError(f"{origin!r} must use https, because logins are sent from it")
+        default_port = 443 if parsed.scheme == "https" else 80
+        expected = f"{parsed.scheme}://{parsed.hostname}" + (f":{port}" if port and port != default_port else "")
+        if origin != expected:
+            raise ValueError(f"{origin!r} must be written as {expected!r}")
+    return value
+
+
+OriginsText = Annotated[str, AfterValidator(_valid_origins)]
 
 
 def _translate_libpq_tls_options(database_url: str) -> str:
@@ -103,6 +132,10 @@ class Settings(BaseSettings):
     password_reset_ttl_minutes: int = 30
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
+    # Websites whose pages may call this API from a browser, separated by
+    # commas. Kept as text for the same reason as the rate limits below.
+    cors_allowed_origins: OriginsText = ""
+
     # Defaults point at the local Mailpit container (docker-compose.yml),
     # which accepts mail on 1025 without auth or TLS. A real provider needs
     # all of these set in the environment. 127.0.0.1 rather than
@@ -135,6 +168,10 @@ class Settings(BaseSettings):
     # and someone holding a stolen token gets 5 guesses at the current
     # password per 15 minutes, about 20 in the token's 60-minute life.
     rate_limit_change_password_user: RateLimitText = "5/15m"  # noqa: S105 (a rate limit, not a password)
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return _split_origins(self.cors_allowed_origins)
 
     @field_validator("database_url")
     @classmethod

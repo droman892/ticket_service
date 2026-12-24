@@ -62,12 +62,20 @@ Anywhere else, set `FORWARDED_ALLOW_IPS` to the proxy's own address, so Uvicorn 
 
 ## Authorization
 
-- Roles are checked on the server for every protected route. The whole `/users` router requires an admin, and the CSV import requires an admin on the route itself.
+- Roles are checked on the server for every protected route. The whole `/users` router requires an admin, and the CSV import requires an admin on the route itself. `GET /agents` is open to every logged-in user and returns no email address.
 - An agent may edit only tickets assigned to them, may assign a new ticket only to themselves, and can never reassign one. Admins can edit and reassign any ticket.
 - A closed ticket is immutable for everyone, admins included. The lifecycle rules live in one pure module (`src/services/ticket_lifecycle.py`) that `PATCH`, the resolution endpoint and the CSV import all share, so no path can skip them.
 - The last active admin cannot be deactivated or demoted, because there is no other way to create an admin through the API. New tickets cannot be assigned to a deactivated agent.
 
 **Accepted decision.** An agent who still holds tickets can be promoted to admin, and those tickets then belong to an admin. Blocking the promotion was rejected because closed tickets can never be reassigned, so the block could be permanent. Assignment checks that the assignee is an active agent at the moment of assignment only.
+
+## Calls from web pages
+
+Browsers refuse to let a page on one address read answers from another unless the server allows it. `CORS_ALLOWED_ORIGINS` lists the exact addresses that may, and it is empty by default. Startup fails on a wildcard, on anything that is not a plain origin, and on `http` outside the local machine. Only the methods and headers the API uses are allowed, and credentials are not, because the API never uses cookies.
+
+This protects users of a browser. It is not access control, because any program that is not a browser ignores it. Every route still checks the token and the role.
+
+A `500` is sent from outside this check, so a page on an allowed address sees it as a failed connection rather than a readable answer. ADR 0007 records the options.
 
 ## Input handling
 
