@@ -74,6 +74,12 @@ async def list_all(session: AsyncSession) -> list[User]:
     return list(result.scalars().all())
 
 
+async def list_agents(session: AsyncSession) -> list[User]:
+    """Deactivated agents included, because their tickets stay assigned to them (FR21)."""
+    result = await session.execute(select(User).where(User.role == Role.AGENT).order_by(User.username))
+    return list(result.scalars().all())
+
+
 # Any fixed bigint works as long as nothing else takes an advisory lock
 # with the same key. This one is "tkt_admn" read as ASCII bytes, which keeps
 # it recognisable in pg_locks (objid holds the low 32 bits).
