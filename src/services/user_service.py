@@ -186,7 +186,12 @@ async def update_user(session: AsyncSession, user: User, data: UserUpdate) -> Us
         # then the admin removal lock. It is taken whenever an email is
         # given, even an unchanged one, because only the locked row can
         # tell whether it really changes.
-        await password_reset_token_repository.lock_reset_requests(session, user.id)
+        #
+        # Autoflush is off because it would write the caller's pending
+        # changes first. That would lock the user row before this lock, and
+        # a constraint violation would skip _flush's rollback and mapping.
+        with session.no_autoflush:
+            await password_reset_token_repository.lock_reset_requests(session, user.id)
         # FOR UPDATE only when the email differs from the copy the caller
         # loaded, so an unchanged address does not wait for every insert
         # that references this user. The locked row decides, and if another
