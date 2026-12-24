@@ -18,15 +18,15 @@ Full detail on what each role can and can't do is in `docs/requirements.md`.
 
 ## Business case
 
-No real team has used this service yet, so every figure in this section is an assumption or an estimate with its basis shown. The only measured numbers are the benchmark results under [Performance](#performance). Replace the assumptions with real figures from a real team before relying on them.
+No real team has used this service yet, so this section makes no claim about time or money saved. Its only figures are the benchmark results measured under [Performance](#performance).
 
-**Who has the problem (assumed).** A support team of roughly 3 to 15 people that works tickets out of a shared spreadsheet, an email inbox or CSV files passed between people. One lead usually owns the weekly status report.
+**Who it is meant for.** A small support team that works tickets out of a shared spreadsheet, an email inbox or CSV files passed between people. Someone on the team has to put the status report together by hand.
 
-**What it costs today**
+**What goes wrong without it**
 
 - Tickets get lost or worked twice, because nothing records who owns each one.
 - Anyone can edit any row, so a ticket can be closed by mistake or reopened without anyone noticing, and nothing shows who did it.
-- Status counts are compiled by hand. Assumed at about 2 hours a week per lead for filtering and counting by status, priority and customer. At an assumed loaded cost of $50 an hour, that estimate is about $5,000 a year per lead (2 hours x 50 weeks x $50).
+- Counts by status, priority and customer are compiled by hand, again for every report.
 - Merging CSVs from several people brings in duplicate ticket IDs, misspelled statuses and shifted columns, which then flow into reports.
 
 **What changes with ticket_service**
@@ -369,7 +369,7 @@ Requires the Postgres container to be running (`docker compose up -d db`). The s
 .venv\Scripts\python -m mypy
 ```
 
-About 570 tests run in roughly two minutes. Besides each endpoint's rules and error shapes, they cover the bugs typical of this kind of service, each written as a failing test before it was fixed.
+Besides each endpoint's rules and error shapes, the tests cover the bugs typical of this kind of service, each written as a failing test before it was fixed.
 
 - Inputs that pass validation but crash the database driver.
 - Excel's CSV quirks.
