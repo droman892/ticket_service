@@ -75,8 +75,10 @@ def test_a_missing_setting_does_not_print_the_other_settings_in_the_startup_erro
     assert "database_url" in message
 
 
-def test_the_app_starts_without_a_test_database_url() -> None:
+def test_the_app_starts_without_a_test_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
     # A deployed container has no test database and shouldn't need to name one.
+    # CI sets the variable, so it is removed here to make it really missing.
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
     settings = Settings(_env_file=None, jwt_secret="k" * 48, database_url="postgresql+asyncpg://u:p@db/app")  # type: ignore[call-arg]
 
     assert settings.test_database_url == ""
