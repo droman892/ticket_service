@@ -1,0 +1,60 @@
+name: Pull request text
+
+# Checks the pull request title, body and branch name for blocked terms.
+# It runs apart from ci.yml, so the check reports on the latest title and
+# body. ci.yml also reruns on an edit, in a separate concurrency group, so
+# an edit never cancels its full run. "synchronize" is included
+# because a required check has to report on every new head commit.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+# A newer run for the same pull request cancels the older one.
+concurrency:
+  group: pr-text-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# Read-only token. The check reads only the event payload and the checkout.
+permissions:
+  contents: read
+
+# Actions are pinned to full commit SHAs, because a tag can be moved to
+# point at different code after it has been reviewed.
+jobs:
+  pr-text:
+    name: Blocked terms in the pull request
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The terms gate uses only the standard library, so nothing is
+      # installed.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      # Values from the event are passed as environment variables, never
+      # spliced into the script, so a crafted title cannot run as code.
+      #
+      # The body of a dependency update pull request is skipped, but its
+      # title and branch are not. That body quotes upstream release notes,
+      # which can contain blocked text the project did not write. The
+      # ruleset allows only rebase merges, so the body never reaches the
+      # history of main, and the commits themselves are still scanned by
+      # the history check in ci.yml. The skip needs the bot as the pull
+      # request author, a branch in this repository and a dependabot/
+      # branch, so a fork cannot claim it.
+      - name: Blocked terms in the pull request
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BRANCH: ${{ github.head_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          body="$PR_BODY"
+          if [ "$PR_AUTHOR" = "dependabot[bot]" ] && [ "$PR_HEAD_REPO" = "$GITHUB_REPOSITORY" ] && [ "${PR_BRANCH#dependabot/}" != "$PR_BRANCH" ]; then
+            body=""
+          fi
+          printf '%s\n%s\n%s\n' "$PR_TITLE" "$body" "$PR_BRANCH" | python scripts/repo_checks.py terms --stdin "pull request"

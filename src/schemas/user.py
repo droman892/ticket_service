@@ -38,6 +38,16 @@ class UserUpdate(RequestModel):
     password: Password | None = None
 
 
+class AgentResponse(BaseModel):
+    """What any logged-in user may see of an agent. No email address."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    is_active: bool
+
+
 class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

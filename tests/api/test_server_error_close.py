@@ -67,9 +67,9 @@ async def test_a_crash_before_the_body_is_read_sends_one_500_that_closes_the_con
         assert b"\r\nconnection: close\r\n" in head.lower()
 
         # The server closes instead of waiting for the rest of the body, so
-        # the read ends. Nothing follows the one plain-text body.
+        # the read ends. Nothing follows the one JSON body.
         rest = await asyncio.wait_for(reader.read(), READ_TIMEOUT_SECONDS)
-        assert rest == b"Internal Server Error"
+        assert rest == b'{"detail":"Internal server error"}'
     finally:
         writer.close()
 
@@ -111,4 +111,4 @@ async def test_the_crash_is_still_raised_to_the_server_after_the_single_500() ->
     assert [start["status"] for start in starts] == [500]
     assert (b"connection", b"close") in starts[0]["headers"]
     body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
-    assert body == b"Internal Server Error"
+    assert body == b'{"detail":"Internal server error"}'
