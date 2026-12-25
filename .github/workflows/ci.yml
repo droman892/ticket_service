@@ -8,8 +8,13 @@ on:
   push:
     branches: [main]
   pull_request:
-    # "edited" reruns the checks when the title, body or base branch changes
-    # after opening.
+    # "edited" reruns every job when the base branch changes, because code
+    # tested against one base must be tested again before it merges into
+    # another. An edit to the title or body also reruns every job on the
+    # same commit. Skipping those jobs would report them as passing, which
+    # could hide an earlier failure, so the full run is kept at the cost
+    # of extra CI minutes per edit. The pull request text itself is
+    # checked by pr-text.yml.
     types: [opened, synchronize, reopened, edited]
   schedule:
     # Mondays at 06:00 UTC. New advisories are published against versions
@@ -19,10 +24,16 @@ on:
   workflow_dispatch:
 
 # A newer run of the same pull request cancels the older one, so rapid
-# edits do not stack runs. A push to main or a scheduled run is never
-# cancelled once it has started.
+# pushes do not stack runs. A run started by an edit to the title or body
+# alone goes in a separate group keyed on the head commit, so it never
+# cancels a run started by a push, and a newer edit to the same commit
+# cancels the older edit run instead of stacking another one. GitHub sets
+# github.event.changes.base only when the base changed, so a base change
+# shares the normal group and cancels the older run.
+# A push to main or a scheduled run is never cancelled once it has
+# started.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'edited' && !github.event.changes.base) && format('edit-{0}', github.event.pull_request.head.sha) || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Read-only token. No job here needs to write to the repository.
@@ -62,31 +73,7 @@ jobs:
           echo "JWT_SECRET=$secret" >> "$GITHUB_ENV"
       - name: Blocked terms in files and every commit
         run: python scripts/repo_checks.py terms --rev HEAD --history HEAD
-      # Values from the event are passed as environment variables, never
-      # spliced into the script, so a crafted title cannot run as code.
-      #
-      # The body of a dependency update pull request is skipped, but its
-      # title and branch are not. That body quotes upstream release notes,
-      # which can contain blocked text the project did not write. The
-      # ruleset allows only rebase merges, so the body never reaches the
-      # history of main, and the commits themselves are still scanned by
-      # --history above. The skip needs the bot as the pull request author,
-      # a branch in this repository and a dependabot/ branch, so a fork
-      # cannot claim it.
-      - name: Blocked terms in the pull request
-        if: github.event_name == 'pull_request'
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_BRANCH: ${{ github.head_ref }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-        run: |
-          body="$PR_BODY"
-          if [ "$PR_AUTHOR" = "dependabot[bot]" ] && [ "$PR_HEAD_REPO" = "$GITHUB_REPOSITORY" ] && [ "${PR_BRANCH#dependabot/}" != "$PR_BRANCH" ]; then
-            body=""
-          fi
-          printf '%s\n%s\n%s\n' "$PR_TITLE" "$body" "$PR_BRANCH" | python scripts/repo_checks.py terms --stdin "pull request"
+      # The pull request title, body and branch are checked by pr-text.yml.
       - name: Blocked terms in repository metadata
         env:
           GH_TOKEN: ${{ github.token }}
@@ -96,7 +83,7 @@ jobs:
           | python scripts/repo_checks.py terms --stdin "repository description, homepage and topics"
       - name: Secrets in files
         run: python scripts/repo_checks.py secrets --rev HEAD
-      - name: Lint and debug leftovers
+      - name: Lint, formatting and debug leftovers
         run: python scripts/repo_checks.py lint
       - name: Build
         run: python scripts/repo_checks.py build
@@ -206,8 +193,8 @@ jobs:
       - name: pytest
         run: python scripts/repo_checks.py tests
       # Fails when most model changes (tables, columns, types, indexes,
-      # foreign keys) have no matching migration. Autogenerate does not see
-      # new values on a Postgres enum, server_default changes or CHECK
+      # foreign keys, server defaults) have no matching migration.
+      # Autogenerate does not see new values on a Postgres enum or CHECK
       # constraints, so those still need a hand-written migration. It runs
       # after pytest because the test fixtures upgrade from an empty schema
       # and downgrade back to base, and running it first would turn that
@@ -220,3 +207,85 @@ jobs:
         run: |
           python -m alembic upgrade head
           python -m alembic check
+
+  docker:
+    name: Docker image
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    services:
+      # Throwaway database that exists only for this job, set up like the
+      # one in the test job. The password is not a secret for the same
+      # reasons.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ticket_service
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: ticket_service
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ticket_service -d ticket_service"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # The app containers below use the host network, so 127.0.0.1 reaches
+      # the service container's published port, as it does in the test job.
+      DATABASE_URL: postgresql+asyncpg://ticket_service:ci-only@127.0.0.1:5432/ticket_service
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Plain docker commands, so this job needs no action beyond checkout.
+      - name: Build
+        run: docker build -t ticket-service:ci .
+      # The same generator as the test job. The runner's own python3 is
+      # enough for one standard-library call, so setup-python is skipped.
+      # Masked before it enters the job environment, because Actions prints
+      # job environment variables in each later step's log header.
+      - name: Generate JWT secret
+        run: |
+          secret="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          echo "::add-mask::$secret"
+          echo "JWT_SECRET=$secret" >> "$GITHUB_ENV"
+      # "-e NAME" without a value copies the variable from the job
+      # environment, so the secret never appears on a command line.
+      - name: Migrations run in the image
+        run: >-
+          docker run --rm --network host -e DATABASE_URL -e JWT_SECRET
+          ticket-service:ci python -m alembic upgrade head
+      - name: Start the API
+        run: >-
+          docker run -d --name ticket-service --network host
+          -e DATABASE_URL -e JWT_SECRET ticket-service:ci
+      # Polls for up to 60 seconds. /health answers 200 with
+      # {"status": "ok"} only once the app is up and its database query
+      # succeeds. The loop stops early if the container has exited, because
+      # waiting longer cannot help.
+      - name: Health check passes
+        run: |
+          for _ in $(seq 1 30); do
+            if [ "$(docker inspect -f '{{.State.Running}}' ticket-service)" != "true" ]; then
+              echo "::error::The container exited before /health passed."
+              exit 1
+            fi
+            body="$(curl -fsS --max-time 5 http://127.0.0.1:8000/health || true)"
+            if [ -n "$body" ] && python3 -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1]) == {"status": "ok"} else 1)' "$body"; then
+              echo "/health returned $body"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::/health did not return 200 with {\"status\": \"ok\"} within 60 seconds."
+          exit 1
+      # The Dockerfile drops root with USER. This fails if that line is
+      # removed or the user is changed to root.
+      - name: Runs as a non-root user
+        run: |
+          uid="$(docker exec ticket-service id -u)"
+          echo "The API runs as uid $uid."
+          [ "$uid" != "0" ]
+      - name: Container logs
+        if: failure()
+        run: docker logs ticket-service || true

@@ -8,11 +8,13 @@ on timing luck.
 """
 
 import asyncio
+import hashlib
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -20,8 +22,8 @@ from src.api import tickets as tickets_api
 from src.api import users as users_api
 from src.config import get_settings
 from src.core.security import create_access_token, verify_password
-from src.models import Role, Status, Ticket, TicketResolution, User
-from src.repositories import password_reset_token_repository, ticket_repository
+from src.models import PasswordResetToken, Role, Status, Ticket, TicketResolution, User
+from src.repositories import password_reset_token_repository, ticket_repository, user_repository
 from src.schemas.user import UserUpdate
 from src.services import password_reset_service
 from src.services.password_reset_service import issue_reset_code
@@ -132,10 +134,11 @@ async def test_a_reset_code_redeemed_twice_at_once_works_only_once(
     async with session_factory() as session:
         issued = await issue_reset_code(session, agent.email, get_settings())
     assert issued is not None
+    # Both read the code as unused before either takes a lock.
     monkeypatch.setattr(
         password_reset_service.password_reset_token_repository,
-        "get_by_token_hash_for_update",
-        overlap(password_reset_token_repository.get_by_token_hash_for_update, after=True),
+        "get_by_token_hash",
+        overlap(password_reset_token_repository.get_by_token_hash, after=True),
     )
 
     first, second = await asyncio.gather(
@@ -150,6 +153,150 @@ async def test_a_reset_code_redeemed_twice_at_once_works_only_once(
     winning_password = "first-password" if first.status_code == 204 else "second-password"
     assert verify_password(winning_password, stored.password_hash)
     assert stored.token_version == 1
+
+
+async def test_two_codes_for_one_account_redeemed_at_once_do_not_deadlock(
+    live_client: AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    make_committed_user: Callable[..., Awaitable[User]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two reset requests that overlap can leave two unused codes. Each
+    # confirm marks the account's other codes used, so if each held its own
+    # code's row while waiting for the user row, they would deadlock.
+    agent = await make_committed_user(username="agent1")
+    async with session_factory() as session:
+        first = await issue_reset_code(session, agent.email, get_settings())
+        assert first is not None
+        second_code = "a-second-code-left-unused-by-an-overlapping-request"
+        session.add(
+            PasswordResetToken(
+                user_id=agent.id,
+                token_hash=hashlib.sha256(second_code.encode("utf-8")).hexdigest(),
+                expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            )
+        )
+        await session.commit()
+    # Both confirms reach the user row lock together.
+    monkeypatch.setattr(
+        password_reset_service.user_repository,
+        "get_by_id_for_no_key_update",
+        overlap(user_repository.get_by_id_for_no_key_update),
+    )
+
+    responses = await asyncio.gather(
+        live_client.post("/auth/password-reset/confirm", json={"code": first.code, "new_password": "first-password"}),
+        live_client.post("/auth/password-reset/confirm", json={"code": second_code, "new_password": "second-password"}),
+        return_exceptions=True,
+    )
+
+    # One wins, and its confirm marks the other code used.
+    # An exception (a deadlock) is shown by name rather than failing the sort.
+    statuses = sorted(str(getattr(response, "status_code", repr(response))) for response in responses)
+    assert statuses == ["204", "400"]
+    loser = next(response for response in responses if getattr(response, "status_code", None) == 400)
+    assert isinstance(loser, Response)
+    assert loser.json() == {"detail": "Invalid or expired reset code"}
+
+
+async def test_a_reset_request_does_not_wait_on_a_lock_held_on_the_user_row(
+    session_factory: async_sessionmaker[AsyncSession], make_committed_user: Callable[..., Awaitable[User]]
+) -> None:
+    # FR24: the endpoint must not reveal which addresses are registered.
+    # A request that waited on the user row would be slow only for real
+    # accounts, whenever a password change or an assignment held that row.
+    agent = await make_committed_user(username="agent1")
+
+    async with session_factory() as holder:
+        await user_repository.get_by_id_for_no_key_update(holder, agent.id)
+
+        async def request() -> object:
+            async with session_factory() as session:
+                return await issue_reset_code(session, agent.email, get_settings())
+
+        pending = asyncio.ensure_future(request())
+        try:
+            done, _ = await asyncio.wait({pending}, timeout=2.0)
+            assert done
+        finally:
+            # Released and awaited even when the assertion fails, so the
+            # request never outlives the test.
+            await holder.commit()
+            issued = await pending
+    assert issued is not None
+
+
+async def test_a_reset_code_that_expires_while_the_password_is_hashed_fails(
+    live_client: AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    make_committed_user: Callable[..., Awaitable[User]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Expiry is judged again once the locks are held. Here the code's expiry
+    # passes during the hash (moved into the past, which stands in for the
+    # clock reaching it).
+    agent = await make_committed_user(username="agent1", password="old-password")
+    async with session_factory() as session:
+        issued = await issue_reset_code(session, agent.email, get_settings())
+    assert issued is not None
+    real_hash = password_reset_service.hash_password_async
+
+    async def hash_while_the_code_expires(password: str) -> str:
+        async with session_factory() as other:
+            token = (await other.execute(select(PasswordResetToken))).scalar_one()
+            token.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            await other.commit()
+        return await real_hash(password)
+
+    monkeypatch.setattr(password_reset_service, "hash_password_async", hash_while_the_code_expires)
+
+    response = await live_client.post(
+        "/auth/password-reset/confirm", json={"code": issued.code, "new_password": "new-password"}
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Invalid or expired reset code"}
+    async with session_factory() as session:
+        stored = await session.get(User, agent.id)
+    assert stored is not None
+    assert verify_password("old-password", stored.password_hash)
+
+
+async def test_a_reset_code_redeemed_while_its_account_is_deactivated_fails(
+    live_client: AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    make_committed_user: Callable[..., Awaitable[User]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # FR25: a code for a deactivated account fails. A deactivation that
+    # commits while the new password is hashed must still count.
+    agent = await make_committed_user(username="agent1", password="old-password")
+    async with session_factory() as session:
+        issued = await issue_reset_code(session, agent.email, get_settings())
+    assert issued is not None
+    real_hash = password_reset_service.hash_password_async
+
+    async def hash_while_an_admin_deactivates(password: str) -> str:
+        async with session_factory() as other:
+            target = await other.get(User, agent.id)
+            assert target is not None
+            target.is_active = False
+            await other.commit()
+        return await real_hash(password)
+
+    monkeypatch.setattr(password_reset_service, "hash_password_async", hash_while_an_admin_deactivates)
+
+    response = await live_client.post(
+        "/auth/password-reset/confirm", json={"code": issued.code, "new_password": "new-password"}
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Invalid or expired reset code"}
+    async with session_factory() as session:
+        stored = await session.get(User, agent.id)
+    assert stored is not None
+    assert verify_password("old-password", stored.password_hash)
+    assert stored.token_version == agent.token_version
 
 
 async def test_two_admins_demoting_each_other_at_once_leave_one_admin(

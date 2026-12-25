@@ -1,0 +1,11 @@
+# An allow-list: everything is excluded, then only what the image needs is
+# let back in. A new file, a secrets file (.env and friends) or local
+# tooling can therefore never reach the build context by accident.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!alembic.ini
+!alembic/
+!src/
+**/__pycache__
