@@ -1,5 +1,6 @@
 import logging
 import smtplib
+import ssl
 from collections.abc import Callable
 from email.message import EmailMessage
 
@@ -26,7 +27,10 @@ def send_email(settings: Settings, to: str, subject: str, body: str) -> None:
     try:
         with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as smtp:
             if settings.smtp_starttls:
-                smtp.starttls()
+                # A default context checks the certificate and host name.
+                # Without one, smtplib encrypts but trusts any server, so
+                # the SMTP password and reset codes could be intercepted.
+                smtp.starttls(context=ssl.create_default_context())
             if settings.smtp_username and settings.smtp_password:
                 smtp.login(settings.smtp_username, settings.smtp_password)
             smtp.send_message(message)

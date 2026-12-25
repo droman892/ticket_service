@@ -1,3 +1,4 @@
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
@@ -32,6 +33,9 @@ from ..services.ticket_service import (
 from .body_limit import body_limit
 from .deps import get_current_user, require_role
 from .errors import CONFLICT_RESPONSE, ConflictError, validation_error
+from .rate_limit import RATE_LIMITED_RESPONSE, RateLimits, enforce, get_rate_limits
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
 
@@ -84,14 +88,19 @@ async def create(
         raise validation_error("body", "assigned_agent_id", str(exc)) from None
 
 
-@router.post("/import", response_model=ImportResult, responses=CONFLICT_RESPONSE)
+@router.post("/import", response_model=ImportResult, responses={**CONFLICT_RESPONSE, **RATE_LIMITED_RESPONSE})
 @body_limit(MAX_IMPORT_FILE_SIZE + _MULTIPART_OVERHEAD, IMPORT_SIZE_ERROR)
 async def import_csv(
     file: UploadFile = File(...),
     mode: ImportMode = Query(default="create"),
     current_user: User = Depends(require_role(Role.ADMIN)),
     session: AsyncSession = Depends(get_session),
+    limits: RateLimits = Depends(get_rate_limits),
 ) -> ImportResult:
+    # Keyed on the admin, so it can only run after the role check. The
+    # upload has been received by then (the body limit caps it), but the
+    # parse, the validation and the database work have not started.
+    enforce(limits.import_user, str(current_user.id))
     # By the time this runs, the multipart parser has already received the
     # whole body, so this check alone would not stop a huge upload. The
     # server-side cap is the @body_limit above, which BodySizeLimit
@@ -102,13 +111,29 @@ async def import_csv(
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=IMPORT_SIZE_ERROR)
 
     try:
-        return await import_tickets_csv(session, content, mode)
+        result = await import_tickets_csv(session, content, mode)
     except MalformedCsvError as exc:
         raise validation_error("file", "file", str(exc)) from None
     except ImportConflictError:
         raise ConflictError(
             "Other requests created tickets from this file during the import. Nothing was imported, so retry it.", []
         ) from None
+
+    # The counts go to the log as well as the response, so an import can be
+    # audited later without its response body (requirements.md §4,
+    # Observability). Row errors are left out because they quote values
+    # from the file.
+    logger.info(
+        "CSV import finished",
+        extra={
+            "mode": mode,
+            "total": result.total,
+            "inserted": result.inserted,
+            "updated": result.updated,
+            "skipped": result.skipped,
+        },
+    )
+    return result
 
 
 @router.get("/summary", response_model=TicketSummary)

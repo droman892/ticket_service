@@ -21,7 +21,7 @@ dependencies = [
     # The asyncio extra pulls in greenlet, which SQLAlchemy's async engine
     # needs and recent releases no longer install by default.
     "sqlalchemy[asyncio]>=2.0",
-    "asyncpg>=0.30",
+    "asyncpg>=0.32.0",
     "alembic>=1.13",
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
