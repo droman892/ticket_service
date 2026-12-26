@@ -39,7 +39,7 @@ class UserUpdate(RequestModel):
 
 
 class AgentResponse(BaseModel):
-    """What any logged-in user may see of an agent. No email address."""
+    """What agents and admins may see of an agent. No email address."""
 
     model_config = ConfigDict(from_attributes=True)
 

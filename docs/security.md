@@ -62,7 +62,7 @@ Anywhere else, set `FORWARDED_ALLOW_IPS` to the proxy's own address, so Uvicorn 
 
 ## Authorization
 
-- Roles are checked on the server for every protected route. The whole `/users` router requires an admin, and the CSV import requires an admin on the route itself. `GET /agents` is open to every logged-in user and returns no email address.
+- Roles are checked on the server for every protected route. The whole `/users` router requires an admin, and the CSV import requires an admin on the route itself. `GET /agents` requires an agent or an admin and returns no email address, and any role added later is refused until it is allowed by name.
 - An agent may edit only tickets assigned to them, may assign a new ticket only to themselves, and can never reassign one. Admins can edit and reassign any ticket.
 - A closed ticket is immutable for everyone, admins included. The lifecycle rules live in one pure module (`src/services/ticket_lifecycle.py`) that `PATCH`, the resolution endpoint and the CSV import all share, so no path can skip them.
 - The last active admin cannot be deactivated or demoted, because there is no other way to create an admin through the API. New tickets cannot be assigned to a deactivated agent.

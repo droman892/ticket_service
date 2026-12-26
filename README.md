@@ -72,7 +72,7 @@ A hosted help desk is the better choice for a team that wants email intake, a cu
 
 **Agent names (any logged-in user)**
 
-- `GET /agents` returns the id, username and active state of every agent, so a client can show who a ticket belongs to. Email addresses stay admin-only.
+- `GET /agents` returns the id, username and active state of every agent, so a client can show who a ticket belongs to. It is open to agents and admins only, and email addresses stay admin-only.
 
 **Tickets**
 
