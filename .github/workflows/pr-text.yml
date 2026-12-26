@@ -9,15 +9,20 @@ name: Pull request text
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
+  # The checks on a pull request opened by open-pr.yml wait for a click, so the push itself is checked too.
+  push:
+    branches-ignore: [main, "dependabot/**"]
 
 # A newer run for the same pull request cancels the older one.
 concurrency:
-  group: pr-text-${{ github.event.pull_request.number }}
+  group: pr-text-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Read-only token. The check reads only the event payload and the checkout.
+# Read-only token. The check reads the event payload, or the pull request
+# itself after a push, and the checkout.
 permissions:
   contents: read
+  pull-requests: read # read the text of the pull request after a push
 
 # Actions are pinned to full commit SHAs, because a tag can be moved to
 # point at different code after it has been reviewed.
@@ -49,10 +54,28 @@ jobs:
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
-          PR_BRANCH: ${{ github.head_ref }}
+          PR_BRANCH: ${{ github.head_ref || github.ref_name }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            pull=""
+            for _ in $(seq 1 40); do
+              pull="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=main -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0] // empty')" || pull=""
+              [ -n "$pull" ] && [ "$(jq -r .head.sha <<<"$pull")" = "$GITHUB_SHA" ] && break
+              pull=""
+              sleep 5
+            done
+            if [ -z "$pull" ]; then
+              echo "::error::No open pull request shows this commit."
+              exit 1
+            fi
+            PR_TITLE="$(jq -r .title <<<"$pull")"
+            PR_BODY="$(jq -r '.body // ""' <<<"$pull")"
+            export PR_TITLE PR_BODY
+          fi
           body="$PR_BODY"
           if [ "$PR_AUTHOR" = "dependabot[bot]" ] && [ "$PR_HEAD_REPO" = "$GITHUB_REPOSITORY" ] && [ "${PR_BRANCH#dependabot/}" != "$PR_BRANCH" ]; then
             body=""

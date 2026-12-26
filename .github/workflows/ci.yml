@@ -5,8 +5,9 @@ name: CI
 # failure here.
 
 on:
+  # Every branch, because the checks on a pull request opened by open-pr.yml wait for a click.
   push:
-    branches: [main]
+    branches-ignore: ["dependabot/**"]
   pull_request:
     # "edited" reruns every job when the base branch changes, because code
     # tested against one base must be tested again before it merges into
@@ -94,18 +95,24 @@ jobs:
     name: Secrets in history (gitleaks)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read # gitleaks lists a pull request's commits
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+      # The gitleaks action reads only the commits of one push, so a secret
+      # from an earlier push could be missed. This scans every commit. The
+      # download is checked against a fixed digest, like the pinned actions.
+      - name: Install gitleaks
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITLEAKS_ENABLE_COMMENTS: "false" # the token cannot write comments
+          VERSION: "8.24.3"
+          SHA256: 9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          tar -xz -C "$RUNNER_TEMP" -f "$RUNNER_TEMP/gitleaks.tar.gz" gitleaks
+      - name: Scan every commit
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --no-banner .'
 
   audit:
     name: Dependency audit

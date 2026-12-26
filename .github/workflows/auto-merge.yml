@@ -1,0 +1,85 @@
+# Merges a pull request once a separate security review has passed and every required check is green.
+# The reviewer records its result as a commit status called "Security review" on the exact commit it read.
+# GitHub always runs this file from main, so a branch cannot change the rules it is merged under, and no code
+# from the branch is checked out or run here.
+# It never bypasses the ruleset: GitHub still refuses the merge if a required check is missing or the branch is
+# out of date. A new commit has no review, so it needs a new one.
+# Changes to .github/, .githooks/, scripts/repo_checks.py,
+# mypy.ini or a gitleaks file are never merged here, because they could weaken the checks.
+name: Auto-merge
+
+on:
+  status:
+
+permissions: {}
+
+concurrency:
+  group: auto-merge-${{ github.event.sha }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: Merge when reviewed and green
+    if: >-
+      github.event.context == 'Security review' &&
+      github.event.state == 'success' &&
+      github.event.sender.login == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write # merge
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: write # start the checks on main
+    steps:
+      # Values come in through env and are never interpolated into the script.
+      - name: Wait for the checks, then merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.sha }}
+          POLL_SECONDS: "20"
+        run: |
+          set -euo pipefail
+          stop() { echo "::error::$1"; exit 1; }
+
+          # Exactly one open pull request, from a branch in this repository, whose latest commit is the reviewed one.
+          pulls="$(gh api "repos/$REPO/commits/$SHA/pulls" | jq -c --arg repo "$REPO" --arg sha "$SHA" \
+            '[.[] | select(.state == "open" and .draft == false and .base.ref == "main" and .head.sha == $sha and .head.repo.full_name == $repo)]')"
+          [ "$(jq length <<<"$pulls")" = "1" ] || stop "Expected one open pull request for $SHA."
+          number="$(jq -r '.[0].number' <<<"$pulls")"
+
+          files="$(gh api --paginate "repos/$REPO/pulls/$number/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"
+          [ -n "$files" ] || stop "The changed files could not be read."
+          if grep -Eq '^(\.github/|\.githooks/|scripts/repo_checks\.py$|mypy\.ini$|\.gitleaks)' <<<"$files"; then
+            stop "Pull request $number changes the checks themselves, so it is not merged automatically."
+          fi
+
+          required="$(gh api "repos/$REPO/rules/branches/main" --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | unique')"
+          [ "$(jq length <<<"$required")" -gt 0 ] || stop "main has no required checks, so nothing is merged."
+
+          # 15368 is GitHub Actions. The newest run of each required check counts, once none is still running.
+          for attempt in $(seq 1 120); do
+            runs="$(gh api --paginate "repos/$REPO/commits/$SHA/check-runs?app_id=15368&per_page=100" --jq '.check_runs[] | {id, name, status, conclusion}' | jq -s .)" || runs='[]'
+            state="$(jq -r --argjson required "$required" '
+              [$required[] as $name | [.[] | select(.name == $name)]
+                | if length == 0 or any(.status != "completed") then "waiting"
+                  elif max_by(.id).conclusion == "success" then "passed" else "failed" end]
+              | if any(. == "failed") then "failed" elif all(. == "passed") then "passed" else "waiting" end' <<<"$runs")"
+            [ "$state" = "waiting" ] || break
+            echo "Waiting for the required checks ($attempt)."
+            sleep "$POLL_SECONDS"
+          done
+          [ "$state" = "passed" ] || stop "The required checks have not all passed ($state)."
+
+          review="$(gh api "repos/$REPO/commits/$SHA/status" --jq '[.statuses[] | select(.context == "Security review")][0].state // "none"')"
+          [ "$review" = "success" ] || stop "The security review no longer passes ($review)."
+
+          # "sha" makes GitHub refuse if the branch has moved since the review.
+          gh api --method PUT "repos/$REPO/pulls/$number/merge" -f merge_method=rebase -f sha="$SHA" \
+            || stop "GitHub refused the merge. If the branch is behind main, rebase it, push, and have it reviewed again."
+          echo "Merged pull request $number."
+
+          # A merge made with the built-in token does not start the checks on main.
+          gh workflow run ci.yml --repo "$REPO" --ref main

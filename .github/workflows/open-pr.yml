@@ -1,0 +1,54 @@
+# Opens a pull request for every branch pushed by the repository owner.
+# The built-in token opens it, so no access key is stored. GitHub holds back the checks on a pull request opened
+# with that token, so the check workflows also run on the push itself.
+# Forks push to their own repository, so they never start this. Dependabot opens its own pull requests.
+# Merging is a separate step, see auto-merge.yml.
+name: Open pull request
+
+on:
+  push:
+    branches-ignore: [main, "dependabot/**"]
+
+permissions: {}
+
+concurrency:
+  group: open-pr-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  open:
+    name: Open pull request
+    if: github.actor == github.repository_owner && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write # open the pull request
+    steps:
+      # Values come in through env and are never interpolated into the script.
+      - name: Open the pull request if there is none
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          compare="$(gh api "repos/$REPO/compare/main...$SHA")"
+          if [ "$(jq -r .ahead_by <<<"$compare")" = "0" ]; then
+            echo "Nothing to merge."
+            exit 0
+          fi
+
+          number="$(gh api --method GET "repos/$REPO/pulls" -f state=open -f base=main -f head="$OWNER:$BRANCH" --jq '.[0].number // empty')"
+          if [ -z "$number" ]; then
+            # The title is the first commit's subject. The description lists every commit message.
+            title="$(jq -r '.commits[0].commit.message | split("\n")[0]' <<<"$compare")"
+            body="$(jq -r '[.commits[].commit.message] | join("\n\n")' <<<"$compare")"
+            if ! number="$(gh api "repos/$REPO/pulls" -f title="$title" -f body="$body" -f head="$BRANCH" -f base=main --jq .number)"; then
+              echo "::error::The pull request could not be opened. Check that Settings > Actions > General > Allow GitHub Actions to create and approve pull requests is on."
+              exit 1
+            fi
+            echo "Opened pull request $number."
+          fi

@@ -424,6 +424,16 @@ CI runs the tests against a throwaway PostgreSQL service container with a JWT se
 
 The blocked terms are stored as SHA-256 digests, so the list does not appear in the repository itself. `scripts/repo_checks.py hash-term <word>` prints the digest to add a new one.
 
+### From branch to `main`
+
+1. Push a branch. `.github/workflows/open-pr.yml` opens the pull request, titled after the first commit. The checks run on the push.
+2. Someone other than the author reviews the exact commit for security and records the result as a commit status called `Security review`.
+3. `.github/workflows/auto-merge.yml` waits for every required check, then rebase-merges. It stops if a check fails, the review is missing or the branch is behind `main`. A new commit needs a new review.
+
+The ruleset on `main` still decides, and nothing bypasses it. Changes to `.github/`, `.githooks/`, `scripts/repo_checks.py`, `mypy.ini` or a gitleaks file are never merged automatically, because they could weaken the checks. Both workflows act only on branches in this repository, never on forks, and use GitHub's built-in token, so no access key is stored. They need **Settings > Actions > General > Allow GitHub Actions to create and approve pull requests**.
+
+ADR 0008 (`docs/adr/0008-merge-reviewed-branches-automatically.md`) explains the choice.
+
 ## Security notes
 
 `docs/security.md` has the full threat model, every control and where it lives, a checklist for deploying safely, and the accepted risks. The short version follows.

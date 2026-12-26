@@ -115,11 +115,11 @@ Rules that are checked before a write must still hold when the write happens. Ea
 
 - All configuration comes from environment variables (see `.env.example`). `.env` is ignored by Git and by the Docker build context.
 - The Git hooks and CI block commits that contain keys, tokens, credentials in URLs or secret files, and CI runs gitleaks over the whole history. CI generates a throwaway JWT secret for each run.
-- The container image contains no configuration or secrets, runs as an unprivileged user (uid 10001), and checks its own health through `GET /health`. CI builds it on every push to `main` and every pull request, and fails if it runs as root.
+- The container image contains no configuration or secrets, runs as an unprivileged user (uid 10001), and checks its own health through `GET /health`. CI builds it on every push and every pull request, and fails if it runs as root.
 
 ## Dependencies
 
-`pip-audit` checks every dependency against the PyPI and OSV advisory databases in CI, before every push, and every Monday. Any finding fails the check. An advisory can be accepted only by listing it in `scripts/repo_checks.py` with a reason and a date to revisit. CI actions are pinned to commit SHAs, and every workflow token is read-only.
+`pip-audit` checks every dependency against the PyPI and OSV advisory databases in CI, before every push, and every Monday. Any finding fails the check. An advisory can be accepted only by listing it in `scripts/repo_checks.py` with a reason and a date to revisit. CI actions are pinned to commit SHAs, and every workflow token is read-only, except in the two that open and merge pull requests (ADR 0008). Those check out no code and use no outside actions.
 
 ## Deploying it safely
 
